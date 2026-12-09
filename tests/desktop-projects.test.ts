@@ -48,6 +48,50 @@ test("Desktop migrated state reads local project roots without legacy roots", ()
   );
 });
 
+test("Desktop migrated state includes only ordered local projects when an order exists", () => {
+  const projects = {
+    stale: { rootPaths: ["D:\\Stale"] },
+    current: { rootPaths: ["D:\\Current"] },
+  };
+  assert.deepEqual(
+    parseDesktopProjects({ "local-projects": projects, "project-order": ["current"] }),
+    [{ cwd: "D:\\Current", name: "Current" }],
+  );
+  assert.deepEqual(
+    parseDesktopProjects({ "local-projects": projects, "project-order": [] }),
+    [],
+  );
+});
+
+test("Desktop migrated state rejects malformed legacy roots", () => {
+  for (const invalidRoots of [null, "D:\\Current", undefined]) {
+    assert.throws(
+      () => parseDesktopProjects({
+        "electron-saved-workspace-roots": invalidRoots,
+        "local-projects": { current: { rootPaths: ["D:\\Current"] } },
+      }),
+      /E_DESKTOP_PROJECT_STATE_INVALID/,
+    );
+  }
+});
+
+test("Desktop migrated order can select matching local roots by absolute path", () => {
+  assert.deepEqual(
+    parseDesktopProjects({
+      "local-projects": {
+        stale: { rootPaths: ["D:\\Stale"] },
+        current: { rootPaths: ["D:\\Current", "D:\\Sibling"] },
+        other: { rootPaths: ["D:\\Other"] },
+      },
+      "project-order": ["d:\\current\\", "D:\\Unknown", "other"],
+    }),
+    [
+      { cwd: "D:\\Current", name: "Current" },
+      { cwd: "D:\\Other", name: "Other" },
+    ],
+  );
+});
+
 test("Desktop project ids resolve through local-projects before ordering roots", () => {
   assert.deepEqual(
     parseDesktopProjects({

@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 
 import {
   BridgeEngine,
+  isMissingThreadError,
   type CodexEvent,
   type CodexTurnStarter,
   type BridgeEngineOptions,
@@ -164,17 +165,14 @@ export class BridgeDaemon {
       // Only trusted UUID snapshots are pruned; startup retries any cleanup.
     }
 
-    let mainThreadId = this.#options.state.getBridgeSettings().mainThreadId;
+    const previousMainThreadId = this.#options.state.getBridgeSettings().mainThreadId;
+    let mainThreadId = previousMainThreadId;
     if (mainThreadId) {
       try {
         await this.#options.codex.resumeThread(mainThreadId);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (/no rollout found for thread id/iu.test(message)) {
-          mainThreadId = null;
-        } else {
-          throw error;
-        }
+        if (!isMissingThreadError(error)) throw error;
+        mainThreadId = null;
       }
     }
     if (!mainThreadId) {
@@ -190,7 +188,17 @@ export class BridgeDaemon {
         name: "微信主会话",
         threadId: mainThreadId,
       });
-      this.#options.state.setMainThreadId(mainThreadId);
+      if (previousMainThreadId) {
+        this.#options.state.replaceMissingMainThread({
+          previousThreadId: previousMainThreadId,
+          replacementThreadId: mainThreadId,
+          accountId: this.#options.session.botId,
+          controllerUserId: this.#options.session.controllerUserId,
+          replacedAtMs: this.#options.now(),
+        });
+      } else {
+        this.#options.state.setMainThreadId(mainThreadId);
+      }
     }
 
     if (this.#options.media) {

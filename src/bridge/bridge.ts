@@ -3483,7 +3483,7 @@ function turnFailureKey(threadId: string, turnId: string): string {
   return JSON.stringify([threadId, turnId]);
 }
 
-function isMissingThreadError(error: unknown): boolean {
+export function isMissingThreadError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /no rollout found for thread id/iu.test(message);
 }

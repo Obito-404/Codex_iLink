@@ -394,7 +394,11 @@ test("daemon periodically prunes expired transport state and orphaned media", as
       close() {},
       onEvent() { return () => undefined; },
       async readThread() { return { thread: { status: { type: "active" } } }; },
-      async resumeThread() { throw new Error("keep queued"); },
+      async resumeThread(threadId) {
+        if (threadId === "thread-main") return { thread: { id: threadId } };
+        assert.equal(threadId, "thread-media");
+        throw new Error("keep queued");
+      },
       async setThreadName() { return {}; },
       async startThread() { assert.fail("main thread already exists"); },
       async startTurn() { assert.fail("queued media must not start"); },

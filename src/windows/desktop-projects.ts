@@ -36,8 +36,19 @@ export function readDesktopProjects(primaryPath: string): DesktopProject[] {
 
 export function parseDesktopProjects(value: unknown): DesktopProject[] {
   if (!isRecord(value)) throw invalidDesktopProjectState();
-  const savedRoots = value["electron-saved-workspace-roots"];
-  if (!Array.isArray(savedRoots)) throw invalidDesktopProjectState();
+  const hasSavedRoots = "electron-saved-workspace-roots" in value;
+  const savedRoots = hasSavedRoots ? value["electron-saved-workspace-roots"] : [];
+  const localProjects = value["local-projects"];
+  if (localProjects !== undefined && !isRecord(localProjects)) {
+    throw invalidDesktopProjectState();
+  }
+  if (!Array.isArray(savedRoots) || (!hasSavedRoots && localProjects === undefined)) {
+    throw invalidDesktopProjectState();
+  }
+  const projectOrder = value["project-order"];
+  if (projectOrder !== undefined && !Array.isArray(projectOrder)) {
+    throw invalidDesktopProjectState();
+  }
 
   const roots = new Map<string, string>();
   for (const rawRoot of savedRoots) {
@@ -45,17 +56,21 @@ export function parseDesktopProjects(value: unknown): DesktopProject[] {
     if (!cwd) throw invalidDesktopProjectState();
     if (!roots.has(pathKey(cwd))) roots.set(pathKey(cwd), cwd);
   }
+  if (!hasSavedRoots && localProjects !== undefined) {
+    for (const project of Object.values(localProjects)) {
+      if (!isRecord(project) || !Array.isArray(project.rootPaths)) {
+        throw invalidDesktopProjectState();
+      }
+      for (const rawRoot of project.rootPaths) {
+        const cwd = normalizeProjectPath(rawRoot);
+        if (!cwd) throw invalidDesktopProjectState();
+        if (!roots.has(pathKey(cwd))) roots.set(pathKey(cwd), cwd);
+      }
+    }
+  }
 
   const ordered: string[] = [];
   const seen = new Set<string>();
-  const projectOrder = value["project-order"];
-  if (projectOrder !== undefined && !Array.isArray(projectOrder)) {
-    throw invalidDesktopProjectState();
-  }
-  const localProjects = value["local-projects"];
-  if (localProjects !== undefined && !isRecord(localProjects)) {
-    throw invalidDesktopProjectState();
-  }
   for (const orderEntry of projectOrder ?? []) {
     const resolved = resolveOrderedRoots(orderEntry, localProjects);
     for (const cwd of resolved.roots) {
@@ -69,9 +84,12 @@ export function parseDesktopProjects(value: unknown): DesktopProject[] {
       seen.add(key);
     }
   }
-  for (const [key, cwd] of roots) {
-    if (seen.has(key)) continue;
-    ordered.push(cwd);
+  // When migrated state supplies an order, unlisted local roots are stale.
+  if (hasSavedRoots || projectOrder === undefined) {
+    for (const [key, cwd] of roots) {
+      if (seen.has(key)) continue;
+      ordered.push(cwd);
+    }
   }
 
   const projects = ordered.map((cwd) => ({

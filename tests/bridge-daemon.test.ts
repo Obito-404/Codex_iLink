@@ -227,8 +227,123 @@ test("daemon creates one persistent main thread and polls iLink", async () => {
     });
     await restarted.start();
     assert.equal(starts, 1);
-    assert.deepEqual(resumed, ["thread-desktop"]);
+    assert.deepEqual(resumed, ["thread-desktop", "thread-main"]);
     await restarted.stop();
+  } finally {
+    leases.close();
+    state.close();
+    rmSync(directory, { force: true, recursive: true });
+  }
+});
+
+test("daemon replaces a missing main thread and delivers its queued turns to the replacement", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "codex-ilink-missing-main-"));
+  const databasePath = join(directory, "state.sqlite");
+  const state = new SqliteState(databasePath);
+  const leases = new SqliteTurnLeaseStore(databasePath);
+  state.bindController({ accountId: "bot-a", boundAtMs: 1, userId: "controller-a" });
+  state.setMainThreadId("missing-main");
+  leases.tryAcquire({
+    createdAtMs: 1,
+    instanceId: "previous-instance",
+    operationId: "previous-operation",
+    owner: "bridge",
+    threadId: "missing-main",
+    turnId: null,
+  });
+  state.createDispatchIntent({
+    body: turnBody("possibly started before restart"),
+    contextToken: "ctx-previous",
+    createdAtMs: 1,
+    dedupeKey: "previous-message",
+    operationId: "previous-operation",
+    threadId: "missing-main",
+  });
+  for (const threadId of ["missing-main", "project-thread"]) {
+    state.enqueueQueuedTurn({
+      body: turnBody(`queued for ${threadId}`),
+      contextToken: `ctx-${threadId}`,
+      createdAtMs: 2,
+      dedupeKey: `message-${threadId}`,
+      threadId,
+    });
+  }
+  let replacements = 0;
+  const started: Array<{ messageId: string; text: string; threadId: string }> = [];
+  const notifiedContexts: string[] = [];
+  const daemon = new BridgeDaemon({
+    bridgeInstanceId: "bridge-instance",
+    codex: {
+      close() {},
+      onEvent() { return () => undefined; },
+      async readThread({ threadId }) {
+        if (threadId === "missing-main") {
+          throw new Error("no rollout found for thread id missing-main");
+        }
+        return { thread: { id: threadId, turns: [] } };
+      },
+      async resumeThread(threadId: string) {
+        if (threadId === "missing-main") {
+          throw new Error(`no rollout found for thread id ${threadId} (code=-32600)`);
+        }
+        return { thread: { id: threadId } };
+      },
+      async setThreadName() { return {}; },
+      async startThread() {
+        replacements += 1;
+        return { thread: { id: "replacement-main" } };
+      },
+      async startTurn(input) {
+        started.push({
+          messageId: input.clientUserMessageId,
+          text: input.text,
+          threadId: input.threadId,
+        });
+        return { turn: { id: `turn-${input.threadId}` } };
+      },
+    },
+    hookReceiver: {
+      async close() {}, async drainSpool() { return 0; }, async start() {},
+    },
+    ilink: {
+      async getUpdates() { return { cursor: "cursor", kind: "timeout" as const }; },
+      async sendText(input) {
+        notifiedContexts.push(input.contextToken);
+        return { accepted: true as const, clientId: input.clientId };
+      },
+    },
+    inboxDirectory: join(directory, "Inbox"),
+    leases,
+    newThreadPermissions: () => ({}),
+    newId: randomUUID,
+    now: () => 1_000,
+    session,
+    state,
+  });
+  try {
+    await daemon.start();
+    assert.equal(replacements, 1);
+    assert.equal(state.getBridgeSettings().mainThreadId, "replacement-main");
+    assert.deepEqual(started, [
+      {
+        messageId: "message-missing-main",
+        text: "queued for missing-main",
+        threadId: "replacement-main",
+      },
+      {
+        messageId: "message-project-thread",
+        text: "queued for project-thread",
+        threadId: "project-thread",
+      },
+    ]);
+    assert.equal(state.countQueuedTurns(), 0);
+    const previous = state.getDispatchIntent("previous-operation");
+    assert.equal(previous?.threadId, "missing-main");
+    assert.equal(previous?.status, "unknown");
+    assert.equal(previous?.completedAtMs, 1_000);
+    assert.equal(leases.getLease("missing-main"), null);
+    assert.deepEqual(notifiedContexts, ["ctx-previous"]);
+    await daemon.stop();
   } finally {
     leases.close();
     state.close();
@@ -279,7 +394,11 @@ test("daemon periodically prunes expired transport state and orphaned media", as
       close() {},
       onEvent() { return () => undefined; },
       async readThread() { return { thread: { status: { type: "active" } } }; },
-      async resumeThread() { throw new Error("keep queued"); },
+      async resumeThread(threadId) {
+        if (threadId === "thread-main") return { thread: { id: threadId } };
+        assert.equal(threadId, "thread-media");
+        throw new Error("keep queued");
+      },
       async setThreadName() { return {}; },
       async startThread() { assert.fail("main thread already exists"); },
       async startTurn() { assert.fail("queued media must not start"); },
@@ -3252,7 +3371,7 @@ test("daemon startup recovers unprocessed inbound and safe queued turns without 
       { text: "recover inbound", threadId: "thread-main" },
       { text: "recover queued", threadId: "thread-queued" },
     ]);
-    assert.deepEqual(resumed, ["thread-main", "thread-queued"]);
+    assert.deepEqual(resumed, ["thread-main", "thread-main", "thread-queued"]);
     assert.equal(state.listInboundMessages()[0]?.body, null);
     assert.equal(state.countQueuedTurns(), 0);
     assert.equal(state.getDispatchIntent("operation-unknown")?.status, "unknown");

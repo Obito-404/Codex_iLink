@@ -2018,6 +2018,82 @@ export class SqliteState {
       .run(threadId);
   }
 
+  replaceMissingMainThread(input: {
+    previousThreadId: string;
+    replacementThreadId: string;
+    accountId: string;
+    controllerUserId: string;
+    replacedAtMs: number;
+  }): void {
+    const { previousThreadId, replacementThreadId, replacedAtMs } = input;
+    if (!replacementThreadId || replacementThreadId === previousThreadId) {
+      throw new Error("expected a new main thread id");
+    }
+    this.#transaction(() => {
+      const replaced = this.#database
+        .prepare(
+          `UPDATE bridge_settings SET main_thread_id = ?
+           WHERE singleton = 1 AND main_thread_id = ?`,
+        )
+        .run(replacementThreadId, previousThreadId);
+      if (replaced.changes !== 1) {
+        throw new Error("main thread changed during recovery");
+      }
+      this.#database
+        .prepare("UPDATE bindings SET thread_id = ? WHERE thread_id = ?")
+        .run(replacementThreadId, previousThreadId);
+      this.#database
+        .prepare("UPDATE notification_routes SET thread_id = ? WHERE thread_id = ?")
+        .run(replacementThreadId, previousThreadId);
+      this.#database
+        .prepare("UPDATE queued_turns SET thread_id = ? WHERE thread_id = ?")
+        .run(replacementThreadId, previousThreadId);
+
+      // turn/start may already have reached Codex for every dispatch intent.
+      // Keep its original identity and report the lost outcome without replay.
+      const active = this.#database.prepare(
+        `SELECT operation_id AS operationId, turn_id AS turnId, status,
+                COALESCE(NULLIF(context_token, ''), (
+                  SELECT NULLIF(i.context_token, '') FROM inbound_messages i
+                  WHERE i.account_id = ? AND i.controller_user_id = ?
+                    AND i.account_id || '/' || i.controller_user_id || '/' || i.message_id = d.dedupe_key
+                ), ?) AS contextToken
+         FROM dispatch_intents d WHERE thread_id = ? AND completed_at_ms IS NULL`,
+      ).all(
+        input.accountId, input.controllerUserId,
+        this.getILinkState(input.accountId)?.contextToken ?? null, previousThreadId,
+      ) as Array<Pick<DispatchIntent, "operationId" | "turnId" | "status"> & {
+        contextToken: string | null;
+      }>;
+      for (const dispatch of active) {
+        const clientId = dispatch.status === "accepted"
+          ? `codex-ilink:${dispatch.turnId}:final`
+          : `codex-ilink:${dispatch.operationId}:unknown`;
+        if (dispatch.contextToken && !this.getOutbox(clientId)) {
+          this.enqueueOutbox({
+            body: "原微信主会话已失效，无法确认此任务的执行结果。请检查后决定是否重发。",
+            clientId,
+            contextToken: dispatch.contextToken,
+            createdAtMs: replacedAtMs,
+            targetUserId: input.controllerUserId,
+          });
+        }
+        if (dispatch.turnId) {
+          this.#deleteOutboundAttachmentIntents(dispatch.operationId, dispatch.turnId);
+        }
+      }
+      this.#database.prepare(
+        `UPDATE dispatch_intents
+         SET status = CASE WHEN status = 'pending' THEN 'unknown' ELSE status END,
+             body = NULL, completed_at_ms = MAX(updated_at_ms, ?), updated_at_ms = MAX(updated_at_ms, ?)
+         WHERE thread_id = ? AND completed_at_ms IS NULL`,
+      ).run(replacedAtMs, replacedAtMs, previousThreadId);
+      this.#database
+        .prepare("DELETE FROM turn_leases WHERE thread_id = ? AND owner = 'bridge'")
+        .run(previousThreadId);
+    });
+  }
+
   setSelectedProjectPath(projectPath: string | null): void {
     this.#database
       .prepare(

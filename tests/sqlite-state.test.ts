@@ -2989,6 +2989,80 @@ test("main thread, project selection, and explicit navigation state persist", ()
   }
 });
 
+test("missing main thread replacement rolls back and can retry after an outbox failure", () => {
+  const directory = mkdtempSync(join(tmpdir(), "codex-ilink-replace-main-"));
+  const path = join(directory, "state.db");
+  const state = new SqliteState(path);
+  const leases = new SqliteTurnLeaseStore(path);
+  const database = new DatabaseSync(path);
+  const replace = () => state.replaceMissingMainThread({
+    accountId: "bot",
+    controllerUserId: "user",
+    previousThreadId: "missing-main",
+    replacementThreadId: "new-main",
+    replacedAtMs: 3,
+  });
+  try {
+    state.setMainThreadId("missing-main");
+    state.setBinding({
+      expiresAtMs: 100,
+      projectPath: null,
+      threadId: "missing-main",
+      updatedAtMs: 1,
+    });
+    for (const threadId of ["missing-main", "project-thread"]) {
+      state.putNotificationRoute({
+        deliveredAtMs: 1, eventId: threadId, expiresAtMs: 100, threadId,
+      });
+    }
+    const queued = state.enqueueQueuedTurn({
+      body: "waiting",
+      createdAtMs: 2,
+      dedupeKey: "waiting-message",
+      threadId: "missing-main",
+    });
+    state.createDispatchIntent({
+      body: "already started",
+      contextToken: "ctx",
+      createdAtMs: 1,
+      dedupeKey: "sent-message",
+      operationId: "sent-op",
+      threadId: "missing-main",
+    });
+    const accepted = state.markDispatchAccepted("sent-op", "sent-turn", 2);
+    database.exec(`CREATE TRIGGER fail_recovery BEFORE INSERT ON outbox
+                   BEGIN SELECT RAISE(ABORT, 'test outbox failure'); END`);
+    assert.throws(replace, /test outbox failure/);
+    assert.equal(state.getBridgeSettings().mainThreadId, "missing-main");
+    assert.deepEqual(state.peekQueuedTurn("missing-main"), queued);
+    assert.deepEqual(state.getDispatchIntent("sent-op"), accepted);
+    assert.equal(state.getBinding(3)?.threadId, "missing-main");
+    assert.deepEqual(
+      state.listLiveNotificationRoutes(3).map((route) => route.threadId),
+      ["missing-main", "project-thread"],
+    );
+
+    database.exec("DROP TRIGGER fail_recovery");
+    replace();
+    assert.equal(state.getBridgeSettings().mainThreadId, "new-main");
+    assert.deepEqual(state.peekQueuedTurn("new-main"), { ...queued, threadId: "new-main" });
+    assert.deepEqual(state.getDispatchIntent("sent-op"), {
+      ...accepted, completedAtMs: 3, updatedAtMs: 3,
+    });
+    assert.equal(state.getOutbox("codex-ilink:sent-turn:final")?.contextToken, "ctx");
+    assert.equal(state.getBinding(3)?.threadId, "new-main");
+    assert.deepEqual(
+      state.listLiveNotificationRoutes(3).map((route) => route.threadId),
+      ["new-main", "project-thread"],
+    );
+  } finally {
+    database.close();
+    leases.close();
+    state.close();
+    rmSync(directory, { force: true, recursive: true });
+  }
+});
+
 test("returning to main and replacing the main thread reset project navigation atomically", () => {
   const directory = mkdtempSync(join(tmpdir(), "codex-ilink-state-"));
   const path = join(directory, "state.db");

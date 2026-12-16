@@ -1027,12 +1027,21 @@ function runProductionHook(
   delete environment.CODEX_ILINK_BRIDGE;
   delete environment.CODEX_ILINK_BRIDGE_INSTANCE;
   delete environment.CODEX_ILINK_LEASE_DB;
-  return spawnSync(process.execPath, [hookScript, expectedEvent], {
+  // Exercise the actual npm entry point, including event selection and stdin.
+  const result = spawnSync(process.execPath, [
+    "--disable-warning=ExperimentalWarning",
+    resolve("dist/cli/launcher.js"),
+    "__hook",
+    "turn",
+    expectedEvent,
+  ], {
     encoding: "utf8",
     env: environment,
     input: JSON.stringify(input),
     timeout: 10_000,
   });
+  assert.equal(result.stderr, "");
+  return result;
 }
 
 function assertAllowed(result: ReturnType<typeof spawnSync>): void {

@@ -7,7 +7,6 @@ import {
   realpathSync,
 } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 
 import { SqliteState } from "../bridge/sqlite-state.ts";
 import {
@@ -49,6 +48,7 @@ import {
   enableWindowsStartupTask,
   inspectWindowsStartupTask,
 } from "../windows/startup-task.ts";
+import { runInternalHook } from "./internal-hook.ts";
 import { runLoginFlow } from "./login-flow.ts";
 import { inspectGuardHooks } from "./guard-status.ts";
 
@@ -273,7 +273,7 @@ export async function runCli(
     if (command === "doctor") return await commands.doctor();
     if (command === "stop") return await commands.stop();
     if (command === "__run") return await runDaemonProcess(io);
-    if (command === "__hook") return await runInternalHook(argv.slice(1));
+    if (command === "__hook") return await runInternalHook(argv.slice(1), runtimePackageRoot());
   } catch (error) {
     io.error(errorMessage(error));
     return 1;
@@ -778,39 +778,6 @@ function startupLaunch(): ReturnType<typeof daemonLaunch> & {
     ...daemonLaunch(),
     hostScript: runtimeStartupHostScript(),
   };
-}
-
-async function runInternalHook(argv: readonly string[]): Promise<number> {
-  const kind = argv[0];
-  const script =
-    kind === "lifecycle"
-      ? "lifecycle-notify.mjs"
-      : kind === "turn"
-        ? "turn-lifecycle-hook.mjs"
-        : null;
-  if (!script) return 2;
-
-  const previousEvent = process.env.CODEX_ILINK_HOOK_EVENT;
-  if (kind === "turn" && argv[1]) {
-    process.env.CODEX_ILINK_HOOK_EVENT = argv[1];
-  }
-  try {
-    const scriptPath = join(
-      runtimePackageRoot(),
-      "plugins",
-      "codex-ilink-probe",
-      "scripts",
-      script,
-    );
-    await import(pathToFileURL(scriptPath).href);
-    return 0;
-  } finally {
-    if (previousEvent === undefined) {
-      delete process.env.CODEX_ILINK_HOOK_EVENT;
-    } else {
-      process.env.CODEX_ILINK_HOOK_EVENT = previousEvent;
-    }
-  }
 }
 
 async function statusCommand(io: CliIo): Promise<number> {

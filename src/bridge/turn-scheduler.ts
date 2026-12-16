@@ -4,6 +4,7 @@ import { CodexOutcomeUnknownError } from "../codex/protocol.ts";
 import type { SqliteTurnLeaseStore, TurnLease } from "../coordination/turn-lease.ts";
 import type { ILinkSession } from "../ilink/protocol.ts";
 import type { CodexTurnStarter } from "./bridge.ts";
+import { inboundReplyClientId } from "./inbox.ts";
 import type { DispatchIntent, OutboxItem, SqliteState } from "./sqlite-state.ts";
 import { inboundFailureText, parseDurableTurnInput } from "./turn-input.ts";
 
@@ -46,10 +47,6 @@ type Candidate = {
 );
 
 type Outcome = "started" | "unknown" | "rejected" | "stale" | "blocked" | "queued";
-
-export function inboundReplyClientId(botId: string, messageId: string): string {
-  return `codex-ilink:inbound:${botId}:${messageId}:reply`;
-}
 
 /** Immediate and queued work share lease acquisition, thread setup, submission
  * and outcome handling. SQLite rechecks ownership and per-thread FIFO at commit. */

@@ -171,6 +171,50 @@ test("bare y stays ordinary while ya reports no pending approval", async () => {
   }
 });
 
+test("aborting intake during a download leaves the entire batch replayable", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "codex-ilink-intake-cancel-"));
+  const state = new SqliteState(join(directory, "state.sqlite"));
+  state.bindController({ accountId: session.botId, boundAtMs: 1, userId: session.controllerUserId });
+  const abort = new AbortController();
+  let downloads = 0;
+  const bridge = new BridgeEngine({
+    ilink: { async sendText() { assert.fail("acceptance must not deliver"); } },
+    media: {
+      async cleanup() {},
+      async resolve({ signal }) {
+        if (++downloads === 1) {
+          abort.abort(new Error("host stopping"));
+          signal?.throwIfAborted();
+        }
+        return {
+          byteLength: 12, displayName: "image.jpg", kind: "image",
+          path: "C:\\media\\image.jpg", status: "stored",
+        };
+      },
+    },
+    newId: () => "unused",
+    now: () => 7_000,
+    session,
+    state,
+  });
+  t.after(() => {
+    bridge.close();
+    state.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  const batch = { cursor: "new", messages: [textMessage(69, "help"), imageMessage(70, "image")] };
+  await bridge.acceptBatch({ cursor: "old", messages: [] });
+  await assert.rejects(bridge.acceptBatch(batch, abort.signal), /host stopping/u);
+  assert.equal(state.getILinkState(session.botId)?.cursor, "old");
+  assert.equal(state.listInboundMessages().length, 0);
+  assert.equal(await bridge.acceptBatch(batch), 2);
+  assert.equal(await bridge.acceptBatch(batch), 0);
+  assert.equal(downloads, 2);
+  assert.equal(state.getILinkState(session.botId)?.cursor, "new");
+  assert.equal(state.listInboundMessages().length, 2);
+});
+
 test("an inbound image reaches Codex as local media and is cleaned after completion", async () => {
   const directory = mkdtempSync(join(tmpdir(), "codex-ilink-media-bridge-"));
   const databasePath = join(directory, "state.sqlite");

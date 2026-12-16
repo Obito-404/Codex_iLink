@@ -376,7 +376,7 @@ export class BridgeDaemon {
       ...(signal ? { signal } : {}),
     });
     if (!this.#workers) await this.#options.hookReceiver.drainSpool();
-    const accepted = updates.kind === "timeout" ? 0 : await this.#bridge.acceptBatch(updates);
+    const accepted = updates.kind === "timeout" ? 0 : await this.#bridge.acceptBatch(updates, signal);
     if (accepted > 0) {
       this.#outbox?.resetDeferred();
       this.#wakeDelivery();

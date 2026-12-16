@@ -12,17 +12,10 @@ import {
   ApprovalCoordinator,
   type PendingApproval,
 } from "./approval-coordinator.ts";
-import {
-  parseControllerMessage,
-  type ParsedControllerMessage,
-} from "./inbound-message.ts";
+import { BridgeInbox, inboundReplyClientId, type InboundMediaPort } from "./inbox.ts";
 import {
   inboundFailureText,
-  parseDurableInboundFailure,
-  parseDurableTurnInput,
-  serializeDurableInboundFailure,
   serializeDurableTurnInput,
-  type DurableInboundFailureCode,
   type DurableTurnAttachment,
   type DurableTurnInput,
 } from "./turn-input.ts";
@@ -30,7 +23,6 @@ import {
   SqliteState,
   OutboundAttachmentIntentError,
   type DispatchIntent,
-  type InboundMessageInput,
   type OutboundAttachmentIntent,
   type OutboxItem,
   type PendingOutboxInput,
@@ -53,7 +45,6 @@ import {
 } from "./outbox-delivery.ts";
 import {
   CODEX_OUTCOME_UNKNOWN_TEXT,
-  inboundReplyClientId,
   TurnScheduler,
 } from "./turn-scheduler.ts";
 import { routeInboundText } from "../domain/route-inbound.ts";
@@ -71,11 +62,6 @@ import type {
   ILinkSession,
   WireWeixinMessage,
 } from "../ilink/protocol.ts";
-import {
-  InboundMediaError,
-  type InboundMediaCandidate,
-  type InboundMediaResolution,
-} from "../media/inbound-media.ts";
 import {
   CodexOutcomeUnknownError,
   type ThreadPermissionSettings,
@@ -106,14 +92,7 @@ export type BridgeEngineOptions = {
   state: SqliteState;
 };
 
-export type InboundMediaPort = {
-  cleanup(dedupeKey: string): Promise<void>;
-  resolve(input: {
-    candidate: InboundMediaCandidate;
-    dedupeKey: string;
-    signal?: AbortSignal;
-  }): Promise<InboundMediaResolution>;
-};
+export type { InboundMediaPort } from "./inbox.ts";
 
 export type ProjectNavigationEntry = {
   cwd: string;
@@ -242,7 +221,7 @@ export class BridgeEngine {
   readonly #leases: SqliteTurnLeaseStore | undefined;
   #mainThreadId: string | undefined;
   readonly #outboundDirectory: string | undefined;
-  readonly #media: InboundMediaPort | undefined;
+  readonly #inbox: BridgeInbox;
   readonly #listProjects: BridgeEngineOptions["listProjects"];
   readonly #newId: () => string;
   readonly #newThreadPermissions: BridgeEngineOptions["newThreadPermissions"];
@@ -295,7 +274,7 @@ export class BridgeEngine {
     this.#outboundDirectory = options.inboxDirectory
       ? outboundMediaDirectory(options.inboxDirectory)
       : undefined;
-    this.#media = options.media;
+    this.#inbox = new BridgeInbox(options);
     this.#listProjects = options.listProjects;
     this.#newId = options.newId;
     this.#newThreadPermissions = options.newThreadPermissions;
@@ -314,7 +293,7 @@ export class BridgeEngine {
       this.#scheduler = new TurnScheduler({
         beginTyping: (turnId, token) => this.#beginTyping(turnId, token),
         bridgeInstanceId: options.bridgeInstanceId,
-        cleanupMedia: (key) => this.#cleanupMedia(key),
+        cleanupMedia: (key) => this.#inbox.cleanupMedia(key),
         codex: options.codex,
         ensureThread: (threadId) => this.#ensureThread(threadId),
         isClosing: () => this.#closing,
@@ -376,45 +355,13 @@ export class BridgeEngine {
     return { accepted, sent };
   }
 
-  /** Commit the cursor and unique inputs together, without awaiting delivery. */
   async acceptBatch(input: {
     cursor: string;
     messages: readonly WireWeixinMessage[];
-  }): Promise<number> {
-    const parsed = input.messages.map((message) =>
-      parseControllerMessage(message, this.#session.controllerUserId),
-    );
-    const knownMessageIds = this.#state.findExistingInboundMessageIds({
-      accountId: this.#session.botId,
-      candidateMessageIds: parsed.flatMap((message) =>
-        message.kind === "ignored" ? [] : [message.messageId],
-      ),
-      controllerUserId: this.#session.controllerUserId,
-    });
-    const acceptedCandidates: InboundMessageInput[] = [];
-    for (const message of parsed) {
-      if (message.kind === "ignored") continue;
-      let body = serializeDurableInboundFailure("unsupported-media");
-      if (!knownMessageIds.has(message.messageId)) {
-        body = await this.#prepareInboundMessage(message);
-        knownMessageIds.add(message.messageId);
-      }
-      acceptedCandidates.push({
-        body,
-        contextToken: message.contextToken,
-        messageId: message.messageId,
-        receivedAtMs:
-          message.kind === "text" ? message.receivedAtMs : this.#now(),
-      });
-    }
-    const accepted = this.#state.acceptInboundBatch({
-      accountId: this.#session.botId,
-      controllerUserId: this.#session.controllerUserId,
-      messages: acceptedCandidates,
-      nextCursor: input.cursor,
-      updatedAtMs: this.#now(),
-    });
-    return accepted.acceptedMessageIds.length;
+  }, signal?: AbortSignal): Promise<number> {
+    return this.#inbox.acceptBatch(input, signal
+      ? AbortSignal.any([signal, this.#shutdown.signal])
+      : this.#shutdown.signal);
   }
 
   async ingestCodexEvent(event: CodexEvent): Promise<boolean> {
@@ -514,7 +461,7 @@ export class BridgeEngine {
       existingFinalOutbox.length > 0 &&
       existingFinalOutbox.every(({ status }) => status === "confirmed")
     ) {
-      await this.#cleanupMedia(dispatch.dedupeKey);
+      await this.#inbox.cleanupMedia(dispatch.dedupeKey);
       this.#turnFailures.delete(turnFailureKey(threadId, turnId));
       this.#userStoppedTurns.delete(stoppedTurnKey);
       await this.scheduleQueuedTurns();
@@ -634,7 +581,7 @@ export class BridgeEngine {
       this.#state.markDispatchCompleted(dispatch.operationId, turnId, this.#now());
     }
     this.#removeDetachedAttachmentSnapshots(attachmentIntents, finalOutbox);
-    await this.#cleanupMedia(dispatch.dedupeKey);
+    await this.#inbox.cleanupMedia(dispatch.dedupeKey);
     this.#turnFailures.delete(turnFailureKey(threadId, turnId));
     this.#userStoppedTurns.delete(stoppedTurnKey);
     try {
@@ -873,51 +820,26 @@ export class BridgeEngine {
   /** Both startup and live delivery consume the same persisted FIFO. */
   async drainInbox(beforeMessage?: () => Promise<void>): Promise<number> {
     let sent = 0;
-    for (const inbound of this.#state.listInboundMessages(this.#session)) {
+    for (const inbound of this.#inbox.pending()) {
       if (this.#closing) break;
-      if (inbound.body === null) continue;
       await beforeMessage?.();
       if (this.#closing) break;
-      const dedupeKey = `${this.#session.botId}/${this.#session.controllerUserId}/${inbound.messageId}`;
-      if (this.#state.hasScheduledDedupeKey(dedupeKey)) {
-        const dispatch = this.#state.getDispatchIntentByDedupeKey(dedupeKey);
-        if (
-          dispatch?.status === "unknown" &&
-          !this.#state.getOutbox(
-            `codex-ilink:${dispatch.operationId}:unknown`,
-          )
-        ) {
-          continue;
-        }
-        this.#clearInbound(inbound.messageId);
-        continue;
-      }
-      let failure = parseDurableInboundFailure(inbound.body);
-      let turnInput: DurableTurnInput | undefined;
-      if (!failure) {
-        try {
-          turnInput = parseDurableTurnInput(inbound.body);
-        } catch {
-          failure = "invalid-media";
-        }
-      }
-      if (!turnInput) {
+      const decoded = this.#inbox.decode(inbound);
+      if (!decoded) continue;
+      const { contextToken, messageId } = inbound;
+      if ("failure" in decoded) {
         this.#batchApprovalConfirmation = undefined;
         await this.#send(
-          inbound.contextToken,
-          inboundFailureText(failure ?? "invalid-media"),
-          inboundReplyClientId(this.#session.botId, inbound.messageId),
+          contextToken,
+          inboundFailureText(decoded.failure),
+          inboundReplyClientId(this.#session.botId, messageId),
         );
-        this.#clearInbound(inbound.messageId);
-        await this.#cleanupMedia(dedupeKey);
+        this.#inbox.claim(messageId);
+        await this.#inbox.cleanupMedia(this.#inbox.dedupeKey(messageId));
         sent += 1;
         continue;
       }
-      sent += await this.#processAcceptedTurn({
-        contextToken: inbound.contextToken,
-        messageId: inbound.messageId,
-        turnInput,
-      });
+      sent += await this.#processAcceptedTurn({ contextToken, messageId, ...decoded });
     }
     return sent;
   }
@@ -988,79 +910,6 @@ export class BridgeEngine {
     );
   }
 
-  async #prepareInboundMessage(
-    message: Exclude<ParsedControllerMessage, { kind: "ignored" }>,
-  ): Promise<string> {
-    const fail = serializeDurableInboundFailure;
-    if (message.kind === "unsupportedMedia") {
-      return fail(
-        message.mediaCandidates?.some(
-          (candidate) =>
-            candidate.status === "unsupported" && candidate.kind === "voice",
-        )
-          ? "voice-transcript-missing"
-          : "unsupported-media",
-      );
-    }
-
-    const intent = parseInboundText(message.text);
-    if (intent.kind !== "message") {
-      const turnInput: DurableTurnInput = {
-        attachments: [],
-        text: message.text,
-        version: 1,
-      };
-      return serializeDurableTurnInput(turnInput);
-    }
-    if (message.hasUnsupportedMedia) return fail("unsupported-media");
-
-    const candidates = message.mediaCandidates ?? [];
-    if (
-      candidates.some(
-        (candidate) =>
-          candidate.status === "unsupported" && candidate.kind === "voice",
-      )
-    ) {
-      return fail("voice-transcript-missing");
-    }
-    if (candidates.length > 0 && !this.#media) {
-      return fail("unsupported-media");
-    }
-
-    const dedupeKey = this.#dedupeKey(message.messageId);
-    const attachments: DurableTurnAttachment[] = [];
-    try {
-      for (const candidate of candidates) {
-        const resolved = await this.#media?.resolve({
-          candidate,
-          dedupeKey,
-          signal: this.#shutdown.signal,
-        });
-        if (!resolved || resolved.status !== "stored") {
-          return fail("voice-transcript-missing");
-        }
-        attachments.push({
-          kind: resolved.kind,
-          name: resolved.displayName,
-          path: resolved.path,
-        });
-      }
-    } catch (error) {
-      return fail(inboundMediaFailureCode(error));
-    }
-
-    const turnInput: DurableTurnInput = {
-      attachments,
-      text: message.text,
-      version: 1,
-    };
-    try {
-      return serializeDurableTurnInput(turnInput);
-    } catch {
-      return fail("invalid-media");
-    }
-  }
-
   async #processAcceptedTurn(input: {
     contextToken: string;
     messageId: string;
@@ -1098,7 +947,7 @@ export class BridgeEngine {
     ) {
       intent = { kind: "message", text: input.turnInput.text };
     }
-    if (intent.kind !== "message" && !this.#claimInbound(input.messageId)) {
+    if (intent.kind !== "message" && !this.#inbox.claim(input.messageId)) {
       // Another Bridge already claimed or terminally handled this control.
       // Only the atomic inbound winner may execute control side effects.
       return 0;
@@ -1132,7 +981,7 @@ export class BridgeEngine {
       if (!result.ok) break;
     }
     if (replies.length === 0) {
-      this.#clearInbound(input.messageId);
+      this.#inbox.claim(input.messageId);
       return 0;
     }
     return this.#replyToCommand(
@@ -1455,7 +1304,7 @@ export class BridgeEngine {
         dispatch.operationId,
         CODEX_OUTCOME_UNKNOWN_TEXT,
       );
-      if (inbound) this.#clearInbound(inbound.messageId);
+      if (inbound) this.#inbox.claim(inbound.messageId);
     }
   }
 
@@ -1610,7 +1459,7 @@ export class BridgeEngine {
         ? 1
         : 0;
     } finally {
-      this.#clearInbound(messageId);
+      this.#inbox.claim(messageId);
     }
   }
 
@@ -2510,7 +2359,7 @@ export class BridgeEngine {
       text: input.turnInput.text,
     });
     if (route.kind === "ambiguousNotificationRoute") {
-      if (!this.#claimInbound(input.messageId)) return 0;
+      if (!this.#inbox.claim(input.messageId)) return 0;
       try {
         return await this.#replyToCommand(
           input.contextToken,
@@ -2518,7 +2367,7 @@ export class BridgeEngine {
           "有多个可回复任务，请先用 p 选择项目，再用 s<n> 进入目标会话。",
         );
       } finally {
-        await this.#cleanupMedia(this.#dedupeKey(input.messageId));
+        await this.#inbox.cleanupMedia(this.#inbox.dedupeKey(input.messageId));
       }
     }
     const applyRouteBinding = (): void => {
@@ -2536,7 +2385,7 @@ export class BridgeEngine {
       applyBinding: applyRouteBinding,
       body: serializedInput,
       contextToken: input.contextToken,
-      dedupeKey: this.#dedupeKey(input.messageId),
+      dedupeKey: this.#inbox.dedupeKey(input.messageId),
       kind: "inbound",
       messageId: input.messageId,
       threadId: route.threadId,
@@ -2663,7 +2512,7 @@ export class BridgeEngine {
       }
       if (!this.#leases.release(lease)) continue;
       this.#state.resolveUnknownDispatch(dispatch.operationId, this.#now());
-      await this.#cleanupMedia(dispatch.dedupeKey);
+      await this.#inbox.cleanupMedia(dispatch.dedupeKey);
       releasedWork = true;
     }
 
@@ -2715,7 +2564,7 @@ export class BridgeEngine {
         if (!isTerminalTurnStatus(turn?.status)) continue;
       }
       this.#state.resolveUnknownDispatch(dispatch.operationId, this.#now());
-      await this.#cleanupMedia(dispatch.dedupeKey);
+      await this.#inbox.cleanupMedia(dispatch.dedupeKey);
       releasedWork = true;
     }
 
@@ -2824,15 +2673,6 @@ export class BridgeEngine {
     }
   }
 
-  async #cleanupMedia(dedupeKey: string): Promise<void> {
-    try {
-      await this.#media?.cleanup(dedupeKey);
-    } catch {
-      // A later startup prune can retry orphan cleanup. Delivery state must
-      // never be rolled back because a local media deletion failed.
-    }
-  }
-
   async #notifySlowDispatch(dispatch: DispatchIntent): Promise<void> {
     const current = this.#state.getDispatchIntent(dispatch.operationId);
     if (
@@ -2857,22 +2697,6 @@ export class BridgeEngine {
     } catch {
       // The durable outbox retries the same one-time progress notice.
     }
-  }
-
-  #dedupeKey(messageId: string): string {
-    return `${this.#session.botId}/${this.#session.controllerUserId}/${messageId}`;
-  }
-
-  #claimInbound(messageId: string): boolean {
-    return this.#state.clearInboundBody(
-      this.#session.botId,
-      this.#session.controllerUserId,
-      messageId,
-    );
-  }
-
-  #clearInbound(messageId: string): void {
-    this.#claimInbound(messageId);
   }
 
   async #ensureThread(threadId: string): Promise<void> {
@@ -2906,21 +2730,6 @@ export class BridgeEngine {
       await this.#codex.readThread({ includeTurns: true, threadId })
     ).thread;
   }
-}
-
-function inboundMediaFailureCode(error: unknown): DurableInboundFailureCode {
-  if (!(error instanceof InboundMediaError)) return "download-failed";
-  if (error.code === "TOO_LARGE") return "too-large";
-  if (
-    error.code === "CANCELLED" ||
-    error.code === "DOWNLOAD_FAILED" ||
-    error.code === "HTTP_ERROR" ||
-    error.code === "REDIRECT_ERROR" ||
-    error.code === "TIMEOUT"
-  ) {
-    return "download-failed";
-  }
-  return "invalid-media";
 }
 
 function outboundMediaFailureText(error: unknown): string {

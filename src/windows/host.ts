@@ -482,6 +482,12 @@ export async function runWindowsHost(
       activeState.getBridgeSettings().awayTimeoutMinutes * 60 * 1_000;
     daemon = new BridgeDaemon({
       activeTaskCounter: power,
+      background: {
+        signal: localAbort.signal,
+        onError: (worker, error) => {
+          console.error(`[ilink] ${worker} failed:`, safeErrorMessage(error));
+        },
+      },
       bridgeInstanceId,
       codex,
       hookReceiver,

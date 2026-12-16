@@ -51,9 +51,9 @@ flowchart LR
 
 ### 3.1 Desktop 插件
 
-- 打包 `SessionStart`、`UserPromptSubmit`、`Stop` 和 `PermissionRequest` Hooks。
+- 打包 `SessionStart`、`UserPromptSubmit`、`Stop` 和 `PermissionRequest` Hooks。npm 安装的 `ilink __hook` 直接加载对应脚本，跳过完整 CLI 初始化和二次启动 Node。
 - 普通生命周期 Hook 只发送 `session_id`、`turn_id`、`cwd`、事件名、模型和权限模式等元数据，不发送完整 Transcript。`PermissionRequest` 额外发送本次请求 ID、绑定完整 Hook 输入（含 `cwd + tool_name + tool_input`）的 SHA-256 指纹，以及最多 500 个 Unicode 字符的可核验摘要，仅走在线 Pipe，不写 Spool。摘要只接受严格白名单 envelope、可验证 Windows `cwd` 的末级项目名、白名单命令工具的唯一字符串 `command` 字段，或能完整解析且不超过 8 个操作的 `apply_patch`；不发送完整本机路径。命令只要包含完整本机绝对路径，就整条回退原生审批，不会脱敏后继续发送微信。未知工具、额外语义字段、绝对/非规范 patch 路径、隐藏/截断操作、控制字符、格式字符、检测到的凭证或伪造回复提示一律不进入微信审批。
-- Hook 优先通过当前用户专属 Named Pipe 通知 Bridge；Pipe 不可用时把同一份元数据写入有界本地 Spool，Bridge 在启动及每轮运行期轮询中 single-flight 排空。单次消费上限为 5 秒；普通生命周期事件失败后直接移入 `dead-letter`，门禁 `UserPromptSubmit` 因承载仲裁状态最多尝试 3 次，耗尽后再隔离。失败事件不会无限重放阻塞微信轮询，并且一次排空最多处理一个失败事件。`UserPromptSubmit` 不在门禁判定前发送生命周期事件；只有当前微信所选项目或已受管任务的 Prompt 需要 observation、但因 SQLite 瞬时写锁无法直接入库时，门禁 Hook 才写入带受控来源标记的 Spool。其他 Desktop 项目立即 fail-open，不记录活动观察或门禁 Spool；其 Stop 完成事件仍通过独立的 fail-open 生命周期通道进入 Pipe 或 Spool，用于离开通知。Bridge 收到 Stop 后先持久化最小终态通知 Job，再由公开 `thread/read(includeTurns=true)` 核验精确回合终态、来源和 `turn.startedAt`：当前 `source=vscode + threadSource=user`（或旧版缺少 `threadSource`）进入普通 Desktop 通知，`source=vscode + threadSource=automation` 进入已安排任务通知，旧版 `source=automation` 保持兼容；显式 `threadSource=null` 对未匹配 Stop 失败关闭，只有精确匹配本地受管 Desktop 证据且 `source=vscode` 时才保守回退为普通 Desktop；CLI、未知/冲突来源、缺失开始时间或开始时间不晚于当前控制者绑定时刻均失败关闭。终态核验必须先只读 `thread/read`；只有已有受管 Desktop 证据且目标回合缺失或线程不可读时才 `thread/resume`，已存在的非终态回合不得 Resume；未匹配的 Stop 保留 Job 重试，避免 Resume 丢失计划来源。独立 App Server 的瞬时 `interrupted` 必须连续稳定约 1 秒才成立，期间若收敛为 `completed` 或 `failed` 则使用最终状态。App Server 暂不可读或 Hook 消费超时时，Job 保留并在启动、轮询时继续对账；每轮最多并发核验 4 个并公平轮转，避免多个慢 Job 线性阻塞微信收发；成功转入延迟候选或 Outbox 后删除。Bridge 在 iLink 长轮询返回后及每条已接受微信消息执行前排空 Hook，避免同批 `/s <n>` 与正文越过该观察。
+- Hook 优先通过当前用户专属 Named Pipe 通知 Bridge；Pipe 不可用时把同一份元数据写入有界本地 Spool，Bridge 在启动、后台核验和逐条处理微信输入前排空，重叠的读取共用同一次操作。单次消费上限为 5 秒；普通生命周期事件失败后直接移入 `dead-letter`，门禁 `UserPromptSubmit` 因承载仲裁状态最多尝试 3 次，耗尽后再隔离。失败事件不会无限重放阻塞微信轮询，并且一次排空最多处理一个失败事件。`UserPromptSubmit` 不在门禁判定前发送生命周期事件；只有当前微信所选项目或已受管任务的 Prompt 需要 observation、但因 SQLite 瞬时写锁无法直接入库时，门禁 Hook 才写入带受控来源标记的 Spool。其他 Desktop 项目立即 fail-open，不记录活动观察或门禁 Spool；其 Stop 完成事件仍通过独立的 fail-open 生命周期通道进入 Pipe 或 Spool，用于离开通知。Bridge 收到 Stop 后先持久化最小终态通知 Job，再由公开 `thread/read(includeTurns=true)` 核验精确回合终态、来源和 `turn.startedAt`：当前 `source=vscode + threadSource=user`（或旧版缺少 `threadSource`）进入普通 Desktop 通知，`source=vscode + threadSource=automation` 进入已安排任务通知，旧版 `source=automation` 保持兼容；显式 `threadSource=null` 对未匹配 Stop 失败关闭，只有精确匹配本地受管 Desktop 证据且 `source=vscode` 时才保守回退为普通 Desktop；CLI、未知/冲突来源、缺失开始时间或开始时间不晚于当前控制者绑定时刻均失败关闭。终态核验必须先只读 `thread/read`；只有已有受管 Desktop 证据且目标回合缺失或线程不可读时才 `thread/resume`，已存在的非终态回合不得 Resume；未匹配的 Stop 保留 Job 重试，避免 Resume 丢失计划来源。独立 App Server 的瞬时 `interrupted` 必须连续稳定约 1 秒才成立，期间若收敛为 `completed` 或 `failed` 则使用最终状态。App Server 暂不可读或 Hook 消费超时时，Job 保留并在启动和后台核验时继续对账；每轮最多并发核验 4 个并公平轮转，避免多个慢 Job 线性阻塞微信收发；成功转入延迟候选或 Outbox 后删除。Bridge 在每条已接受微信消息执行前排空 Hook，避免同批 `/s <n>` 与正文越过该观察。
 - 除 `PermissionRequest` 外，生命周期通知的 Pipe、Spool 合计等待上限 500ms；两者都失败时放行，不阻塞 Desktop。`UserPromptSubmit` 的共享会话写入仲裁是安全边界，不使用这条 fail-open 路径。
 - `PermissionRequest` 通过 Pipe 保持在线回调：`auto_review` 或请求无法完整、安全展示时 stdout 为空并回退 Codex/Desktop；`user + on-request` 审批生成不可复用短码，微信 `y/n` 后输出 `hookSpecificOutput.decision.behavior=allow|deny`。Pipe 离线、无微信上下文或 Hook 断开时不落盘、不复用决定。
 - Bridge 启动的 App Server 带受控来源标记，Hook 据此区分 Bridge 回合和其他本机 Codex 回合，避免重复通知。
@@ -62,7 +62,9 @@ flowchart LR
 ### 3.2 Bridge
 
 - 在当前 Windows 用户登录后由任务计划程序静默启动，不安装系统级 Service。
-- 采用每用户单实例 Mutex，只允许一个 iLink 长轮询消费者。
+- 采用每用户单实例 Mutex，只允许一个 iLink 长轮询消费者。长轮询负责接收、准备附件并持久化输入。其余工作在同一 Bridge 进程中独立运行。
+- 消息入库唤醒调度器，回复入库唤醒发送器。调度和发送各自串行运行，运行中收到的唤醒会合并成下一次扫描。空闲时每 5 秒检查积压，每 15 秒核验 Desktop 事件和 Codex 回合状态。微信长轮询和投递重试互不等待。
+- 关闭时先停止接收，等待已开始的事件落库。若此时产生新回复，最多用 2 秒补发，未确认的记录留给下次启动。
 - 独立于 Desktop 窗口运行；Desktop 关闭后微信入口仍可工作。
 - 维护一个常驻 Codex App Server 子进程，异常退出后重启并对账。
 - 每 60 秒使用公开 `thread/list`、`thread/read` 对已知会话状态进行轻量对账。对账修复状态缓存，但不伪造无法证明来源的完成通知。
@@ -83,7 +85,7 @@ flowchart LR
 - Codex `0.144.4` 已实测不会拒绝两个独立 App Server 对同一 `thread_id` 的并发 `turn/start`，而且会造成历史回合错组。因此不能依赖 `idle` 预检或 Codex `Busy`。
 - 微信主任务、当前绑定任务及仍有微信工作的任务中，Desktop `UserPromptSubmit` Hook 与 Bridge 在回合开始前必须竞争同一个按 `thread_id` 命名的原子租约；Desktop 通过 Hook 获得租约后才继续，Bridge 获得租约后才调用 `turn/start`。失败方阻止或排队，不进入 Codex。
 - 当前微信所选项目中尚未受管的 Desktop 任务不参与门禁并始终放行，只在同一 SQLite 写序列中记录最小活动 turn 观察。若之后通过 `/s <n>` 进入该任务，微信回合会等待观察到精确 `Stop` 且对应 turn 可读为终态；该观察不进入 `/st` 活动任务，也不触发系统保活。其他 Desktop 项目始终放行且不记录活动观察；全项目 Stop 只用于离开通知，不改变项目选择或并发门禁。
-- App Server 的 `thread/read` 等状态读取超时只拒绝该次请求，不终止仍可能持有活动工具回合的进程；后续轮询在同一连接上重试。已接受回合超过约 2 分钟仍无终态时，只向微信持久化发送一次“仍在执行”提示，不释放租约、不取消任务、不自动重试输入。
+- App Server 的 `thread/read` 等状态读取超时只拒绝该次请求，不终止仍可能持有活动工具回合的进程；后台核验在同一连接上重试。已接受回合超过约 2 分钟仍无终态时，只向微信持久化发送一次“仍在执行”提示，不释放租约、不取消任务、不自动重试输入。
 - Bridge 未运行、仲裁关闭时，Desktop Hook 在与仲裁开关相同的 `BEGIN IMMEDIATE` 临界区内 fail-open UPSERT 当前回合；仲裁启用与 Prompt 记录因此有确定先后，Bridge 启动时不会遗漏已在途的 Desktop 回合。状态库尚不存在时由 Hook 先创建最小租约表。
 - Bridge App Server 使用受控环境标记，触发的 `UserPromptSubmit` 只验证已有 Bridge 租约。Bridge `turn/completed` 只能释放自己持有且令牌匹配的租约。
 - 在线 `Stop` 在持久化后即确认接收。Bridge 在后台核实终态，凭精确 Stop 和对应终态释放 Desktop 租约，再判断是否发送通知。管道断开或在场检测超时不会撤销已持久化的 Stop。每批同时处理至多 4 个在线 Stop，其余由持久化任务重试。
@@ -193,7 +195,8 @@ flowchart LR
 - 调用 `turn/start` 前若 Codex 在安全连接重试后仍无法恢复目标任务，本条输入明确回复“未执行”而不转成无限队列；已经持久排队的输入遇到同类终态失败时，必须在同一 SQLite 事务中转为失败 Outbox。
 - 全局最多 3 个微信回合并行，其余进入全局队列。
 - 绑定、队列、iLink 游标、消息去重和 Outbox 都持久化。
-- iLink 入站以“绑定账号 + 微信控制者 + `message_id`”作为去重键；同一事务内先持久化消息和路由，再推进长轮询游标。
+- iLink 入站以“绑定账号 + 微信控制者 + `message_id`”作为去重键；同一事务内持久化消息、回复上下文和长轮询游标。重启恢复和运行期调度都按入库顺序消费。
+- 即时输入和排队输入由同一调度器提交。恢复会话后，SQLite 在事务中复核租约、队首、Desktop 活动与并发上限。后台核验跳过本实例正在恢复或提交的操作，只有启动时才将上次遗留的 pending 归为未知。
 - 调用 `turn/start` 前先保存 Dispatch Intent，并把 iLink 去重键写入 `clientUserMessageId` 作为关联标识；收到 `turn_id` 后再提交状态变更。
 - 若进程在“App Server 已接受、SQLite 尚未记录 `turn_id`”的窗口崩溃，该 Dispatch Intent 标为状态未知，不凭时间猜测并自动重试。
 - Bridge 或 Windows 重启后恢复未过期绑定、文本与附件队列；恢复范围不包括任何 iLink 本地权限状态，任务权限完全取自 Codex。
@@ -216,7 +219,7 @@ flowchart LR
 - 微信接口确认接收只表示通知已被服务端接受，不等同于用户已读。`st` 分别展示接收/重试状态、累计发送尝试、已发送提醒和最短剩余时间。
 - Bridge 关闭或 App Server 审批回调丢失时立即拒绝旧请求，并把审批失效通知写入持久 Outbox；旧短码不得命中新请求。
 - Desktop 生命周期事件只要进入 Pipe 或 Spool 即可恢复处理；如果两者都未记录，对账只修复状态，不凭更新时间合成一条可能错误的主动通知。
-- 通知受 iLink 账号会话、`context_token`、网络和 Token 状态影响；发送失败进入持久化 Outbox，有限退避后停止，用户下次交互时先补发未读摘要。
+- 通知受 iLink 账号会话、`context_token`、网络和 Token 状态影响；普通回复和通知先进入持久化 Outbox。每轮最多投递 3 次，失败后按 30 秒起、最长 15 分钟的指数退避自动重试。有效的新输入也会唤醒投递。同一组命令回复和同一任务的分段结果保持顺序。需要在线回调的审批单独处理，避免重播过期请求。
 - 第一版不宣称主动通知“恰好一次”：发送超时或崩溃发生在服务端接收之后时，可能产生极少量重复通知；真实 iLink 验收需确认固定 `client_id` 是否具有服务端幂等语义。
 
 ## 11. 状态库与数据留存

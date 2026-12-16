@@ -78,6 +78,10 @@ export class OutboxWorker {
     return draining;
   }
 
+  async settled(): Promise<void> {
+    await this.#draining?.catch(() => undefined);
+  }
+
   /** A message may have been committed after the current snapshot was read. */
   wake(signal?: AbortSignal): void {
     if (this.#draining) {

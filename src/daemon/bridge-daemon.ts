@@ -20,6 +20,7 @@ import {
   terminalNotificationOrigin,
   type DesktopTerminalStatus,
 } from "./desktop-notifier.ts";
+import { BackgroundWorker } from "./background-worker.ts";
 import { heartbeatTerminalDecision } from "./heartbeat-notification.ts";
 import {
   isFinalDesktopNotificationPart,
@@ -87,7 +88,13 @@ export type DaemonMediaPort = InboundMediaPort & {
   prune(activeDedupeKeys: ReadonlySet<string>): Promise<number>;
 };
 
+type WorkerName = "dispatch" | "maintenance" | "delivery";
+
 export type BridgeDaemonOptions = {
+  background?: {
+    signal: AbortSignal;
+    onError?: (worker: WorkerName, error: unknown) => void;
+  };
   activeTaskCounter?: ActiveTaskCounterPort;
   bridgeInstanceId: string;
   codex: DaemonCodexPort;
@@ -126,6 +133,9 @@ export class BridgeDaemon {
   #outbox: OutboxWorker | undefined;
   #nextTransportMaintenanceAtMs = 0;
   #started = false;
+  #finalDeliveryRequested = false;
+  #workers: Record<WorkerName, BackgroundWorker> | undefined;
+  #shutdown = new AbortController();
   #terminalNotificationJobOffset = 0;
   #unsubscribe: (() => void) | undefined;
 
@@ -135,6 +145,8 @@ export class BridgeDaemon {
 
   async start(): Promise<void> {
     if (this.#started) return;
+    this.#shutdown = new AbortController();
+    this.#finalDeliveryRequested = false;
     mkdirSync(this.#options.inboxDirectory, { recursive: true });
     const outboundDirectory = outboundMediaDirectory(
       this.#options.inboxDirectory,
@@ -200,7 +212,7 @@ export class BridgeDaemon {
       inboxDirectory: this.#options.inboxDirectory,
       leases: this.#options.leases,
       mainThreadId,
-      wakeOutbox: () => this.#outbox?.wake(),
+      wakeOutbox: () => this.#wakeDelivery(),
       newId: this.#options.newId,
       ...(this.#options.newThreadPermissions
         ? { newThreadPermissions: this.#options.newThreadPermissions }
@@ -260,8 +272,16 @@ export class BridgeDaemon {
     );
     this.#started = true;
     await this.#notifyILinkLifecycle("notifyStart");
+    if (this.#options.background) {
+      this.#createWorkers(this.#options.background);
+      await this.#bridge.restorePendingWork();
+    }
     await this.#options.hookReceiver.start();
     await this.#options.hookReceiver.drainSpool();
+    if (this.#workers) {
+      for (const worker of Object.values(this.#workers)) worker.wake();
+      return;
+    }
     await this.#reconcileTerminalNotificationJobs();
     await this.#allowStartupAuthPause(() => this.#outbox?.drain());
     await this.#reconcilePendingDesktopNotifications();
@@ -285,21 +305,69 @@ export class BridgeDaemon {
     }
   }
 
+  #createWorkers(background: NonNullable<BridgeDaemonOptions["background"]>): void {
+    const signal = AbortSignal.any([background.signal, this.#shutdown.signal]);
+    const worker = (
+      name: WorkerName,
+      intervalMs: number,
+      run: (signal: AbortSignal) => Promise<unknown>,
+    ) => new BackgroundWorker(signal, intervalMs, run, (error) => {
+      if (error instanceof ILinkError && error.kind === "auth-expired") return;
+      background.onError?.(name, error);
+    });
+    this.#workers = {
+      dispatch: worker("dispatch", 5_000, async () => {
+        try {
+          await this.#processInbox();
+          await this.#bridge?.scheduleQueuedTurns();
+        } finally {
+          await this.#syncActiveTaskCount();
+        }
+      }),
+      maintenance: worker("maintenance", 15_000, (signal) => this.#maintain(signal)),
+      delivery: worker("delivery", 5_000, async (signal) => this.#outbox?.drain(signal)),
+    };
+  }
+
+  #wakeDelivery(): void {
+    if (this.#shutdown.signal.aborted || this.#options.background?.signal.aborted) {
+      this.#finalDeliveryRequested = true;
+      return;
+    }
+    if (this.#workers) this.#workers.delivery.wake();
+    else this.#outbox?.wake(this.#shutdown.signal);
+  }
+
+  async #maintain(signal?: AbortSignal): Promise<void> {
+    const now = this.#options.now();
+    this.#maintainTransportState(now);
+    this.#options.state.pruneExpiredDesktopObservationTombstones(now);
+    await this.#options.hookReceiver.drainSpool();
+    await this.#reconcileTerminalNotificationJobs(signal);
+    if (signal?.aborted) return;
+    await this.#bridge?.reconcilePendingWork();
+    await this.#reconcilePendingDesktopNotifications();
+    await this.#syncActiveTaskCount();
+  }
+
+  async #processInbox(): Promise<number> {
+    // A prompt can be spooled between the session selection and the next
+    // message. Observe it before every admission, even during startup replay.
+    return await this.#bridge?.drainInbox(async () => {
+      await this.#options.hookReceiver.drainSpool();
+    }) ?? 0;
+  }
+
   async pollOnce(signal?: AbortSignal): Promise<{ accepted: number; sent: number }> {
     if (!this.#started || !this.#bridge) {
       throw new Error("Bridge daemon is not started");
     }
-    const pollNowMs = this.#options.now();
-    this.#maintainTransportState(pollNowMs);
-    this.#options.state.pruneExpiredDesktopObservationTombstones(
-      pollNowMs,
-    );
-    await this.#options.hookReceiver.drainSpool();
-    await this.#reconcileTerminalNotificationJobs(signal);
-    await this.#bridge.reconcilePendingWork();
-    await this.#reconcilePendingDesktopNotifications();
-    await this.#syncActiveTaskCount();
-    await this.#outbox?.drain(signal);
+    // Single-step callers run the same work inline. The Windows host runs
+    // independent workers, leaving only durable intake on the long-poll path.
+    if (!this.#workers) {
+      await this.#maintain(signal);
+      await this.#outbox?.drain(signal);
+    }
     const cursor =
       this.#options.state.getILinkState(this.#options.session.botId)?.cursor ?? "";
     const updates = await this.#options.ilink.getUpdates({
@@ -307,28 +375,20 @@ export class BridgeDaemon {
       session: this.#options.session,
       ...(signal ? { signal } : {}),
     });
-    // A Desktop prompt can arrive while the iLink long-poll is waiting. Drain
-    // it before processing the returned batch so s<n> cannot race that prompt.
-    await this.#options.hookReceiver.drainSpool();
-    if (updates.kind === "timeout") {
-      const sent = await this.#bridge.drainInbox();
-      if (sent) await this.#outbox?.drain(signal);
-      return { accepted: 0, sent };
+    if (!this.#workers) await this.#options.hookReceiver.drainSpool();
+    const accepted = updates.kind === "timeout" ? 0 : await this.#bridge.acceptBatch(updates);
+    if (accepted > 0) {
+      this.#outbox?.resetDeferred();
+      this.#wakeDelivery();
+    }
+    if (this.#workers) {
+      if (accepted > 0) this.#workers.dispatch.wake();
+      return { accepted, sent: 0 };
     }
     try {
-      const result = await this.#bridge.ingestBatch({
-        beforeAcceptedMessage: async () => {
-          await this.#options.hookReceiver.drainSpool();
-        },
-        cursor: updates.cursor,
-        messages: updates.messages,
-        onAccepted: async () => {
-          this.#outbox?.resetDeferred();
-          this.#outbox?.wake(signal);
-        },
-      });
-      await this.#outbox?.drain(signal);
-      return result;
+      const sent = await this.#processInbox();
+      if (sent || accepted) await this.#outbox?.drain(signal);
+      return { accepted, sent };
     } finally {
       await this.#syncActiveTaskCount();
     }
@@ -457,14 +517,14 @@ export class BridgeDaemon {
     const key = JSON.stringify([event.sessionId, event.turnId]);
     if (this.#liveStops.has(key)) return;
     const stop = { ...event, turnId: event.turnId };
-    if (delivery === "spool") {
+    if (delivery === "spool" && !this.#workers) {
       return this.#reconcileTerminalStop(stop, evidence, 0, signal);
     }
 
     // The Stop is durable. Acknowledge the pipe without making Desktop wait
     // for thread/read or Windows presence. Polling retries deferred jobs.
     if (this.#liveStops.size >= TERMINAL_NOTIFICATION_RECONCILE_BATCH_SIZE) return;
-    const task = this.#reconcileTerminalStop(stop, evidence, 0)
+    const task = this.#reconcileTerminalStop(stop, evidence, 0, this.#shutdown.signal)
       .catch(() => undefined)
       .finally(() => { this.#liveStops.delete(key); });
     this.#liveStops.set(key, task);
@@ -481,6 +541,7 @@ export class BridgeDaemon {
       }
     };
 
+    this.#shutdown.abort(new Error("E_DAEMON_CLOSING"));
     await attempt(() => this.#options.hookReceiver.stopAccepting?.());
     const unsubscribe = this.#unsubscribe;
     this.#unsubscribe = undefined;
@@ -502,6 +563,16 @@ export class BridgeDaemon {
     }
     if (!bridgeClosed) await attempt(() => this.#bridge?.close());
     if (!codexClosed) await attempt(() => this.#options.codex.close());
+    if (this.#workers) {
+      await attempt(() => Promise.all(Object.values(this.#workers ?? {}).map((w) => w.settled())));
+    }
+    await attempt(() => this.#outbox?.settled());
+    // A turn/completed already being read when shutdown began may commit a
+    // final reply after the normal sender stopped. Give it one bounded flush.
+    if (this.#finalDeliveryRequested) {
+      const signal = AbortSignal.timeout(Math.min(2_000, Math.max(1, quiesceTimeoutMs)));
+      await this.#outbox?.drain(signal).catch(() => undefined);
+    }
     await attempt(() => this.#options.hookReceiver.close());
     await attempt(() => this.#notifyILinkLifecycle("notifyStop"));
     await attempt(() =>
@@ -510,6 +581,7 @@ export class BridgeDaemon {
     this.#bridge = undefined;
     this.#terminalNotifier = undefined;
     this.#outbox = undefined;
+    this.#workers = undefined;
     this.#started = false;
     if (cleanupErrors.length > 0) {
       throw new AggregateError(cleanupErrors, "E_DAEMON_STOP");
@@ -517,7 +589,11 @@ export class BridgeDaemon {
   }
 
   async #waitForCodexEvents(timeoutMs: number): Promise<boolean> {
-    const tasks = [...this.#codexEventTasks, ...this.#liveStops.values()];
+    const tasks = [
+      ...this.#codexEventTasks,
+      ...this.#liveStops.values(),
+      ...Object.values(this.#workers ?? {}).map((worker) => worker.settled()),
+    ];
     if (tasks.length === 0) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -688,7 +764,8 @@ export class BridgeDaemon {
     const cleared = state.releaseStoppedDesktopTurnObservation(expected);
     if (released || cleared) {
       try {
-        await this.#bridge?.scheduleQueuedTurns();
+        if (this.#workers) this.#workers.dispatch.wake();
+        else await this.#bridge?.scheduleQueuedTurns();
       } finally {
         await this.#syncActiveTaskCount();
       }
@@ -743,7 +820,7 @@ export class BridgeDaemon {
     });
     if (signal?.aborted) return;
     if (result !== "present" && result !== "cancelled") {
-      void this.#outbox?.drain().catch(() => undefined);
+      this.#wakeDelivery();
     }
   }
 
@@ -875,6 +952,7 @@ export class BridgeDaemon {
           { presence: "away", thread: read.thread },
         );
         if (result !== "present") {
+          this.#workers?.delivery.wake();
           this.#options.state.deletePendingDesktopNotification(
             candidate.threadId,
             candidate.turnId,

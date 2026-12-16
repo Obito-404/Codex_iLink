@@ -370,10 +370,8 @@ export class BridgeEngine {
     beforeAcceptedMessage?: () => Promise<void>;
     cursor: string;
     messages: readonly WireWeixinMessage[];
-    onAccepted?: () => Promise<void>;
   }): Promise<{ accepted: number; sent: number }> {
     const accepted = await this.acceptBatch(input);
-    if (accepted > 0) await input.onAccepted?.();
     const sent = await this.drainInbox(input.beforeAcceptedMessage);
     return { accepted, sent };
   }
@@ -858,10 +856,15 @@ export class BridgeEngine {
     this.#finishAllTyping();
   }
 
-  async recoverPendingWork(): Promise<void> {
+  /** Startup only. Never reclassify a live submission on a periodic pass. */
+  async restorePendingWork(): Promise<void> {
     this.#state.markPendingDispatchesUnknown(this.#now());
     await this.#persistRecoveredUnknownDiagnostics();
     this.#restoreTyping();
+  }
+
+  async recoverPendingWork(): Promise<void> {
+    await this.restorePendingWork();
     await this.reconcilePendingWork();
     await this.drainInbox();
     await this.scheduleQueuedTurns();
@@ -874,6 +877,7 @@ export class BridgeEngine {
       if (this.#closing) break;
       if (inbound.body === null) continue;
       await beforeMessage?.();
+      if (this.#closing) break;
       const dedupeKey = `${this.#session.botId}/${this.#session.controllerUserId}/${inbound.messageId}`;
       if (this.#state.hasScheduledDedupeKey(dedupeKey)) {
         const dispatch = this.#state.getDispatchIntentByDedupeKey(dedupeKey);

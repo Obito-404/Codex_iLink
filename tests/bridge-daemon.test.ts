@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { connect } from "node:net";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -1702,7 +1703,82 @@ test("terminal notification recovery reconciles a bounded batch concurrently and
   }
 });
 
-test("an aborted spooled Stop defers notification and lease release to reconciliation", async () => {
+test("a live Stop is acknowledged after persistence and survives client disconnect during thread/read", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "codex-ilink-live-stop-"));
+  const db = join(directory, "state.sqlite");
+  const state = new SqliteState(db);
+  const leases = new SqliteTurnLeaseStore(db);
+  state.setMainThreadId("thread-main");
+  const pipePath = testPipePath();
+  let finishRead!: () => void;
+  const delayRead = new Promise<void>((resolve) => { finishRead = resolve; });
+  let reads = 0;
+  const hookReceiver = new HookReceiver({
+    onEvent: (event, signal, delivery) => daemon.ingestHookEvent(event, signal, delivery),
+    pipePath,
+    spoolDirectory: join(directory, "spool"),
+  });
+  const daemon: BridgeDaemon = new BridgeDaemon({
+    bridgeInstanceId: "bridge-instance",
+    codex: {
+      close() {},
+      onEvent() { return () => undefined; },
+      async readThread() {
+        reads++;
+        await delayRead;
+        return { thread: { turns: [{ id: "desktop-turn", status: "completed" }] } };
+      },
+      async resumeThread(id) { return { thread: { id } }; },
+      async setThreadName() { return {}; },
+      async startThread() { assert.fail("unexpected new thread"); },
+      async startTurn() { assert.fail("unexpected new turn"); },
+    },
+    hookReceiver,
+    ilink: {
+      async getUpdates() { return { cursor: "", kind: "timeout" as const }; },
+      async sendText() { assert.fail("no notifications without a controller"); },
+    },
+    inboxDirectory: join(directory, "Inbox"),
+    leases,
+    newId: () => "unused",
+    now: () => 10_000,
+    session,
+    state,
+  });
+  t.after(async () => {
+    finishRead();
+    await daemon.stop();
+    leases.close();
+    state.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  await daemon.start();
+  leases.tryAcquire({
+    createdAtMs: 1, instanceId: "desktop", operationId: "desktop-turn",
+    owner: "desktop", threadId: "thread-desktop", turnId: "desktop-turn",
+  });
+  const sendStop = () => new Promise<void>((resolveAck, reject) => {
+    const socket = connect(pipePath, () => {
+      socket.write(JSON.stringify(desktopStopEvent()) + "\n");
+    });
+    socket.setTimeout(2_000, () => socket.destroy(new Error("Stop waited for thread/read")));
+    socket.on("error", reject);
+    socket.once("data", () => {
+      socket.destroy();
+      resolveAck();
+    });
+  });
+  await sendStop();
+  assert.equal(state.listTerminalNotificationJobs(10_000).length, 1);
+  assert.equal(leases.getLease("thread-desktop")?.turnId, "desktop-turn");
+  await sendStop();
+  assert.equal(reads, 1);
+  finishRead();
+  await waitFor(() => state.listTerminalNotificationJobs(10_000).length === 0);
+  assert.equal(leases.getLease("thread-desktop"), null);
+});
+
+test("a slow or aborted notification cannot retain a confirmed stopped Desktop lease", async () => {
   const directory = mkdtempSync(join(tmpdir(), "codex-ilink-daemon-aborted-stop-"));
   const databasePath = join(directory, "state.sqlite");
   const state = new SqliteState(databasePath);
@@ -1776,11 +1852,16 @@ test("an aborted spooled Stop defers notification and lease release to reconcili
     const abort = new AbortController();
     const reconciliation = daemon.ingestHookEvent(desktopStopEvent(), abort.signal);
     await observationStarted;
+    assert.equal(leases.getLease("thread-desktop"), null);
+    assert.equal(leases.tryAcquire({
+      createdAtMs: 3, instanceId: "desktop", operationId: "next-turn",
+      owner: "desktop", threadId: "thread-desktop", turnId: "next-turn",
+    }).acquired, true);
     abort.abort(new Error("spool delivery timed out"));
     resolveObservation({ idleMilliseconds: 20_000, locked: true, state: "away" });
     await reconciliation;
     assert.equal(sent, 0);
-    assert.equal(leases.getLease("thread-desktop")?.turnId, "desktop-turn");
+    assert.equal(leases.getLease("thread-desktop")?.turnId, "next-turn");
     assert.equal(state.listTerminalNotificationJobs(10_000).length, 1);
     await daemon.stop();
   } finally {

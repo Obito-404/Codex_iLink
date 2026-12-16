@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, toNamespacedPath } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
@@ -27,7 +27,7 @@ const threadId = "019f6663-3fa7-7581-93d6-f8a5aee9a067";
 const blocked = {
   continue: false,
   stopReason: "CODEX_ILINK_THREAD_BUSY",
-  systemMessage: "该会话正在执行另一个回合，请稍后重试。",
+  systemMessage: "iLink 暂时无法确认此会话可写，本条消息未提交。请稍后重发，或运行 ilink status 查看原因。",
 };
 
 test("UserPromptSubmit emits telemetry only after the guard decides to fail open", () => {
@@ -210,6 +210,111 @@ test("an interrupted Desktop turn without Stop does not permanently block the ne
     store.close();
     rmSync(directory, { force: true, recursive: true });
   }
+});
+
+test("a stopped Desktop turn can hand off before notification processing finishes", (t) => {
+  const localAppData = mkdtempSync(join(tmpdir(), "codex-ilink-handoff-"));
+  const databasePath = join(localAppData, "Codex_iLink", "state.sqlite");
+  mkdirSync(join(localAppData, "Codex_iLink"));
+  const state = new SqliteState(databasePath);
+  const leases = new SqliteTurnLeaseStore(databasePath);
+  t.after(() => {
+    leases.close();
+    state.close();
+    rmSync(localAppData, { recursive: true, force: true });
+  });
+  state.setMainThreadId(threadId);
+  state.enableArbitration("test-bridge");
+  const path = join(localAppData, `rollout-${threadId}.jsonl`);
+  const send = (event: string, turn: string, transcript = path) =>
+    runProductionHook(localAppData, event, {
+      hook_event_name: event,
+      session_id: threadId,
+      turn_id: turn,
+      transcript_path: transcript,
+    });
+  const terminal = (id: string) => ({
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: id, completed_at: 1_800_000_000 },
+  });
+  const record = (event: unknown) =>
+    writeFileSync(path, JSON.stringify(event) + "\r\n");
+
+  assertAllowed(send("UserPromptSubmit", "a"));
+  record(terminal("a"));
+  assertBlocked(send("UserPromptSubmit", "b")); // No exact Stop yet.
+  assertAllowed(send("Stop", "a"));
+  record(terminal("wrong"));
+  assertBlocked(send("UserPromptSubmit", "b"));
+  record({ type: "event_msg", payload: { type: "user_message", message: terminal("a") } });
+  assertBlocked(send("UserPromptSubmit", "b"));
+  record(terminal("a"));
+  assertAllowed(send("UserPromptSubmit", "b", toNamespacedPath(path)));
+  assertAllowed(send("Stop", "a"));
+  assert.equal(leases.getLease(threadId)?.turnId, "b");
+  assert.equal(leases.releaseStoppedDesktop({ threadId, turnId: "b" }), false);
+  assertBlocked(send("UserPromptSubmit", "c"));
+});
+
+test("Windows local drive namespace paths support recovery without accepting device or UNC paths", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "codex-ilink-verbatim-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const database = join(folder, "state.sqlite");
+  const file = join(folder, `rollout-${threadId}.jsonl`);
+  const send = (turn: string, path: string) =>
+    runHook(database, "UserPromptSubmit", {
+      hook_event_name: "UserPromptSubmit", session_id: threadId,
+      turn_id: turn, transcript_path: path,
+    });
+  assertAllowed(send("a", file));
+  writeFileSync(file, JSON.stringify({
+    type: "event_msg",
+    payload: { type: "turn_aborted", turn_id: "a", reason: "interrupted" },
+  }) + "\n");
+  assertBlocked(send("b", "\\\\.\\" + file));
+  assertBlocked(send("b", "\\\\?\\UNC\\localhost\\C$" + file.slice(2)));
+  assertAllowed(send("b", toNamespacedPath(file)));
+});
+
+test("status reports the latest Desktop rejection without storing prompts or identities", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codex-ilink-block-"));
+  const db = join(root, "Codex_iLink", "state.sqlite");
+  mkdirSync(join(root, "Codex_iLink"));
+  const state = new SqliteState(db);
+  const store = new SqliteTurnLeaseStore(db);
+  t.after(() => {
+    store.close();
+    state.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  state.setMainThreadId(threadId);
+  state.enableArbitration("test-bridge");
+  store.tryAcquire({
+    threadId, owner: "bridge", instanceId: "test-bridge",
+    operationId: "private-operation", turnId: null, createdAtMs: 10,
+  });
+  const diagnostic = join(root, "Codex_iLink", "logs", "guard-last-block.json");
+  const submit = (id: string) => runProductionHook(root, "UserPromptSubmit", {
+    session_id: id, turn_id: "private-turn", hook_event_name: "UserPromptSubmit",
+    cwd: root, prompt: "private-text",
+  });
+  assertAllowed(submit("unrelated"));
+  assert.equal(existsSync(diagnostic), false);
+  assertBlocked(submit(threadId));
+  const data = JSON.parse(readFileSync(diagnostic, "utf8"));
+  assert.deepEqual(data, { atMs: data.atMs, reason: "bridge" });
+  assert.ok(Number.isSafeInteger(data.atMs));
+  const status = () => spawnSync(process.execPath, ["dist/cli/main.js", "status"], {
+    encoding: "utf8",
+    env: { ...process.env, LOCALAPPDATA: root, USERPROFILE: root },
+  }).stdout;
+  assert.match(status(), /上次桌面消息被拦截.*微信正在使用这个会话/u);
+  writeFileSync(diagnostic, JSON.stringify({ ...data, atMs: 1 }));
+  assert.doesNotMatch(status(), /上次桌面消息被拦截/u);
+  writeFileSync(diagnostic, JSON.stringify({ ...data, reason: "private-text" }));
+  assert.doesNotMatch(status(), /private-text|上次桌面消息被拦截/u);
 });
 
 test("transcript text cannot forge a Desktop interruption", () => {

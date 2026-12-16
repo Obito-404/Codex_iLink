@@ -167,6 +167,18 @@ ilink status
 
 然后查看 `%LOCALAPPDATA%\Codex_iLink\logs\bridge.log`。
 
+### Desktop 发送消息后没有回应
+
+先在 PowerShell 运行 `ilink status`，对照拦截时间和刚才的发送时间。Guard 有时会在消息送到模型前阻止同一会话的并发提交。此时原消息不会自动重试。
+
+| 最近一次的提示 | 建议操作 |
+| --- | --- |
+| 微信正在使用这个会话 | 等微信回合结束，再重发未提交的消息 |
+| 没有收到结束信号，或仍在核对上一个回合 | 确认原回合已结束。若反复出现，记录时间并保留现场，不要手动删除状态库或租约 |
+| 缺少回合编号、无法读写锁或锁发生变化 | 运行 `ilink doctor` 检查本机状态，再核对 Guard 的启用和信任状态 |
+
+Guard 只在本机 `%LOCALAPPDATA%\Codex_iLink\logs\guard-last-block.json` 覆盖保存最近一次桌面拦截的时间和原因代码。该记录不含消息、路径或会话标识。`ilink status` 仅展示最近 24 小时的记录。时间不符或没有记录时，不能据此认定消息被 Guard 拦截。详见[共享回合流程图](./adr/0011-shared-turns-require-an-atomic-lease.md)。
+
 ### 微信消息无法进入 Codex
 
 先执行 `ilink doctor`，确认 `Codex iLink Guard` 显示为“已安装并启用”。刷新或重启 Codex Desktop，并在 Hooks 信任页面确认内部 ID `codex-ilink-probe` 已人工允许。`doctor` 无法读取或代替这项人工信任。

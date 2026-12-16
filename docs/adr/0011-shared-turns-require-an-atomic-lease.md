@@ -1,5 +1,37 @@
 # 共享回合必须先取得原子租约
 
-两个独立 Codex App Server 会同时接受同一 `thread_id` 的回合并破坏历史归属，因此废弃“先查 idle、最后依赖 Busy”的方案。Desktop 的 `UserPromptSubmit` Hook 与 Bridge 必须在进入 Codex 前原子竞争同一个按会话命名的本地租约：Desktop 失败时用 `continue:false` 阻止该回合，Bridge 失败时排队；只有租约持有者可以提交，且只能用匹配令牌释放。生命周期通知仍可 fail-open，但租约 I/O 异常必须 fail-closed，优先保证历史不被双写。
+Desktop 和微信使用两个独立的 Codex App Server。两方都可能看到同一个任务空闲，并同时开始写入。为避免历史归属混乱，共享任务用 SQLite 的一行记录表示当前回合的写入权。微信抢不到时排队，Desktop 抢不到时返回 `continue:false`。后者发生在模型收到消息之前，因此该条消息不会自动执行。
 
-Desktop 宿主中断回合时可能不发送 `Stop`。此后只有同一会话的新 Desktop `UserPromptSubmit` 能执行兼容恢复，而且必须从该 Hook 提供、文件名绑定当前 `thread_id` 的本地 rollout 有界尾部读到顶层结构化 `turn_aborted`，其 `turn_id` 精确匹配旧租约且 `reason` 为 `interrupted`。Hook 在同一个 `BEGIN IMMEDIATE` 临界区内用旧租约完整令牌 CAS 为新 Desktop 令牌；它不先删除租约，不接管 Bridge 租约，旧回合延迟到达的 `Stop` 也不能修改新租约。transcript 格式不是稳定契约，因此缺失、超界、未完整写入、损坏或格式变化时一律保持旧租约并阻止新回合。
+## 哪些步骤会影响发消息
+
+```mermaid
+flowchart TD
+    D[桌面发送消息] --> H{UserPromptSubmit 检查会话}
+    H -->|无关项目| A[交给桌面 Codex]
+    H -->|微信所选项目里的普通任务| O[仅记录活动] --> A
+    H -->|共享任务| L{原子获取该会话的租约}
+    W[微信消息] --> L
+    L -->|桌面获得| A
+    L -->|微信获得| B[Bridge 提交回合]
+    L -->|冲突| C[微信排队，桌面提示未提交]
+    B -->|回合完成| R[按原令牌释放]
+    A -->|Stop| S[保存结束事件并回复 Hook]
+    S --> V[后台核实对应回合的终态]
+    V -->|确认结束| R
+    R --> Q[允许下一回合]
+    V --> N[单独处理在场判断和微信通知]
+```
+
+只有共享会话需要争用写入权。Bridge 保存在线 `Stop` 后即回复管道，后台查询不受客户端断开影响。若查询失败，持久化任务会在启动或轮询时重试。确认结束后先释放对应的租约，再进行通知判断。即使通知失败或 Windows 在场检测很慢，用户也能继续输入。在线审批 `PermissionRequest` 仍需单独等待审批结果。
+
+## 同一会话紧接着追问
+
+如果上一个桌面回合仍持有租约，新桌面消息可以用当前 Hook 提供的本地会话记录核对旧回合。只接受同一 `thread_id` 文件末尾最多 1 MiB 内完整的 JSONL 记录，且顶层 `event_msg` 的 `turn_id` 必须与旧回合一致。
+
+| 旧回合情况 | 允许接续的条件 |
+| --- | --- |
+| 用户主动中断，宿主可能没有发送 Stop | 存在 `turn_aborted`，并且 `reason=interrupted` |
+| 正常结束，后台尚未完成核验 | 已记录该回合的 Stop，同时存在带有效完成时间的 `task_complete` |
+| 微信持有租约、回合仍在执行或证据不足 | 保持原租约，拒绝本次桌面提交 |
+
+Windows 同时支持本地盘符路径和 `\\?\C:\…` 形式的盘符路径。拒绝 UNC 和设备路径。文件检查在写事务外进行，接续时在 `BEGIN IMMEDIATE` 内比对旧租约的完整令牌和 Stop 时间后直接替换。不会先删锁，也不会仅凭时间流逝或独立 App Server 报告的 `interrupted` 判断回合已结束。迟到的旧 Stop 无法释放新租约。

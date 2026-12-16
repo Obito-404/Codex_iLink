@@ -25,10 +25,13 @@ export type HookEvent = {
   turnId: string | null;
 };
 
+export type HookDelivery = "pipe" | "spool";
+
 export type HookReceiverOptions = {
   onEvent: (
     event: HookEvent,
     signal: AbortSignal,
+    delivery: HookDelivery,
   ) => Promise<HookDecision | void> | HookDecision | void;
   pipePath: string;
   spoolDeliveryTimeoutMs?: number;
@@ -217,7 +220,7 @@ export class HookReceiver {
     const controller = new AbortController();
     const timeoutError = new Error("E_HOOK_SPOOL_DELIVERY_TIMEOUT");
     const delivery = Promise.resolve().then(() =>
-      this.#onEvent(event, controller.signal),
+      this.#onEvent(event, controller.signal, "spool"),
     );
     let timeout: NodeJS.Timeout | undefined;
     const deadline = new Promise<never>((_resolve, reject) => {
@@ -301,7 +304,7 @@ export class HookReceiver {
       if (event.eventName === "PermissionRequest") {
         socket.write(`${JSON.stringify({ status: "accepted" })}\n`);
       }
-      const decision = await this.#onEvent(event, disconnected.signal);
+      const decision = await this.#onEvent(event, disconnected.signal, "pipe");
       socket.off("close", abort);
       socket.off("error", abort);
       if (socket.destroyed) return;

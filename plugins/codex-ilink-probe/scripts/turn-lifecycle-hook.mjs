@@ -6,6 +6,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -20,7 +21,7 @@ const OBSERVATION_TOMBSTONE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
 const BLOCK_OUTPUT = {
   continue: false,
   stopReason: "CODEX_ILINK_THREAD_BUSY",
-  systemMessage: "该会话正在执行另一个回合，请稍后重试。",
+  systemMessage: "iLink 暂时无法确认此会话可写，本条消息未提交。请稍后重发，或运行 ilink status 查看原因。",
 };
 
 main();
@@ -133,16 +134,17 @@ function main() {
     }
 
     if (!turnId) {
-      if (eventName === "UserPromptSubmit" && failClosed) block();
+      if (eventName === "UserPromptSubmit" && failClosed) block("missing-turn");
       return;
     }
 
     ensureLeaseSchema(database);
-    const interruptedDesktopLease =
+    // Inspect the bounded rollout tail before taking the SQLite write lock.
+    const finishedDesktopLease =
       eventName === "UserPromptSubmit" &&
       !bridgeTurn &&
       (forceArbitration || arbitrationEnabled(database))
-        ? findInterruptedDesktopLease(
+        ? findFinishedDesktopLease(
             database,
             threadId,
             turnId,
@@ -159,28 +161,26 @@ function main() {
       hasTurnLease(database, threadId);
 
     if (eventName === "UserPromptSubmit") {
-      let allowed;
+      let conflict = null;
       if (bridgeTurn) {
-        allowed =
-          arbitrationIsEnabled &&
-          claimBridgeTurn(database, threadId, turnId);
+        if (!arbitrationIsEnabled || !claimBridgeTurn(database, threadId, turnId)) {
+          conflict = "bridge-claim";
+        }
       } else if (!guardedThread) {
         observeDesktopActivity(database, threadId, turnId);
-        allowed = true;
       } else if (arbitrationIsEnabled) {
-        allowed = acquireDesktopLease(
+        conflict = tryAcquireDesktopLease(
           database,
           threadId,
           turnId,
-          interruptedDesktopLease,
+          finishedDesktopLease,
         );
       } else {
         observeDesktopLease(database, threadId, turnId);
-        allowed = true;
       }
       database.exec("COMMIT");
       transactionOpen = false;
-      if (!allowed) block();
+      if (conflict) block(conflict);
       return;
     }
 
@@ -213,7 +213,7 @@ function main() {
     ) {
       spoolGuardObservation(input);
     }
-    if (eventName === "UserPromptSubmit" && failClosed) block();
+    if (eventName === "UserPromptSubmit" && failClosed) block("storage");
   } finally {
     database?.close();
   }
@@ -360,7 +360,8 @@ function arbitrationEnabled(database) {
   }
 }
 
-function acquireDesktopLease(database, threadId, turnId, interruptedLease) {
+// null means acquired. A conflict code describes the row seen under the lock.
+function tryAcquireDesktopLease(database, threadId, turnId, finishedLease) {
   const result = database
     .prepare(`
       INSERT OR IGNORE INTO turn_leases (
@@ -374,7 +375,7 @@ function acquireDesktopLease(database, threadId, turnId, interruptedLease) {
       ) VALUES (?, 'desktop', 'desktop', ?, ?, ?, 1)
     `)
     .run(threadId, turnId, turnId, Date.now());
-  if (Number(result.changes) === 1) return true;
+  if (Number(result.changes) === 1) return null;
 
   const current = database
     .prepare(`
@@ -394,9 +395,12 @@ function acquireDesktopLease(database, threadId, turnId, interruptedLease) {
     current.operationId === turnId &&
     current.turnId === turnId
   ) {
-    return true;
+    return null;
   }
-  if (!interruptedLease) return false;
+  if (current?.owner === "bridge") return "bridge";
+  if (!finishedLease) {
+    return current?.stopSeenAtMs != null ? "desktop-stopping" : "desktop";
+  }
 
   const replacement = database
     .prepare(`
@@ -412,21 +416,22 @@ function acquireDesktopLease(database, threadId, turnId, interruptedLease) {
         AND operation_id = ?
         AND turn_id = ?
         AND created_at_ms = ?
-        AND stop_seen_at_ms IS NULL
+        AND stop_seen_at_ms IS ?
     `)
     .run(
       turnId,
       turnId,
       Date.now(),
       threadId,
-      interruptedLease.operationId,
-      interruptedLease.turnId,
-      interruptedLease.createdAtMs,
+      finishedLease.operationId,
+      finishedLease.turnId,
+      finishedLease.createdAtMs,
+      finishedLease.stopSeenAtMs,
     );
-  return Number(replacement.changes) === 1;
+  return Number(replacement.changes) === 1 ? null : "changed";
 }
 
-function findInterruptedDesktopLease(
+function findFinishedDesktopLease(
   database,
   threadId,
   nextTurnId,
@@ -437,28 +442,28 @@ function findInterruptedDesktopLease(
       SELECT
         operation_id AS operationId,
         turn_id AS turnId,
-        created_at_ms AS createdAtMs
+        created_at_ms AS createdAtMs,
+        stop_seen_at_ms AS stopSeenAtMs
       FROM turn_leases
       WHERE thread_id = ?
         AND owner = 'desktop'
         AND instance_id = 'desktop'
         AND operation_id = turn_id
         AND turn_id <> ?
-        AND stop_seen_at_ms IS NULL
     `)
     .get(threadId, nextTurnId);
   if (
     typeof current?.operationId !== "string" ||
     typeof current.turnId !== "string" ||
     typeof current.createdAtMs !== "number" ||
-    !transcriptShowsInterruptedTurn(transcriptPath, threadId, current.turnId)
+    !transcriptShowsTerminalTurn(transcriptPath, threadId, current)
   ) {
     return null;
   }
   return current;
 }
 
-function transcriptShowsInterruptedTurn(transcriptPath, threadId, turnId) {
+function transcriptShowsTerminalTurn(transcriptPath, threadId, lease) {
   if (!isTranscriptPathForThread(transcriptPath, threadId)) return false;
 
   let descriptor;
@@ -492,7 +497,7 @@ function transcriptShowsInterruptedTurn(transcriptPath, threadId, turnId) {
     }
     if (!tail.endsWith("\n")) return false;
 
-    let interrupted = false;
+    let finished = false;
     for (const line of tail.slice(0, -1).split(/\r?\n/u)) {
       if (!line.trim()) return false;
       let record;
@@ -504,19 +509,22 @@ function transcriptShowsInterruptedTurn(transcriptPath, threadId, turnId) {
       if (!record || typeof record !== "object" || Array.isArray(record)) {
         return false;
       }
-      if (
-        record.type === "event_msg" &&
-        record.payload &&
-        typeof record.payload === "object" &&
-        !Array.isArray(record.payload) &&
-        record.payload.type === "turn_aborted" &&
-        record.payload.turn_id === turnId &&
-        record.payload.reason === "interrupted"
+      const event = record.payload;
+      if (record.type !== "event_msg" || event?.turn_id !== lease.turnId) continue;
+      // A normal completion needs both the exact Stop and a durable end
+      // record. The host can omit Stop when the user interrupts the turn.
+      if (event.type === "turn_aborted" && event.reason === "interrupted") {
+        finished = true;
+      } else if (
+        event.type === "task_complete" &&
+        lease.stopSeenAtMs !== null &&
+        Number.isSafeInteger(event.completed_at) &&
+        event.completed_at > 0
       ) {
-        interrupted = true;
+        finished = true;
       }
     }
-    return interrupted;
+    return finished;
   } catch {
     return false;
   } finally {
@@ -532,11 +540,13 @@ function transcriptShowsInterruptedTurn(transcriptPath, threadId, turnId) {
 
 function isTranscriptPathForThread(transcriptPath, threadId) {
   if (!transcriptPath || !isAbsolute(transcriptPath)) return false;
-  if (
-    process.platform === "win32" &&
-    !/^[A-Za-z]:[\\/]/u.test(transcriptPath)
-  ) {
-    return false;
+  if (process.platform === "win32") {
+    // Windows Codex can pass a canonical \\?\C:\... path. Only allow
+    // ordinary drive paths and their local-drive verbatim equivalents.
+    const drivePath = transcriptPath.startsWith("\\\\?\\")
+      ? transcriptPath.slice(4)
+      : transcriptPath;
+    if (!/^[A-Za-z]:[\\/][^:\0]+$/u.test(drivePath)) return false;
   }
   const name = basename(transcriptPath);
   return name.startsWith("rollout-") && name.endsWith(`-${threadId}.jsonl`);
@@ -710,6 +720,25 @@ function stringField(value, name) {
   return typeof value?.[name] === "string" ? value[name] : null;
 }
 
-function block() {
+function block(reason) {
+  // Never copy prompts, identifiers or paths into diagnostics. Only the
+  // latest production Desktop rejection survives, even during a retry loop.
+  const local = process.env.LOCALAPPDATA;
+  if (
+    local && reason &&
+    process.env.CODEX_ILINK_LEASE_DB === undefined &&
+    process.env.CODEX_ILINK_BRIDGE !== "1"
+  ) {
+    try {
+      const logs = join(local, "Codex_iLink", "logs");
+      mkdirSync(logs, { recursive: true });
+      writeFileSync(
+        join(logs, "guard-last-block.json"),
+        JSON.stringify({ atMs: Date.now(), reason }),
+      );
+    } catch {
+      // A failed diagnostic write must not change the arbitration decision.
+    }
+  }
   process.stdout.write(JSON.stringify(BLOCK_OUTPUT));
 }

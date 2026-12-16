@@ -473,7 +473,8 @@ export async function runWindowsHost(
     power = new PowerRequestController(createPowerRequestCommand());
     let daemon: BridgeDaemon | undefined;
     hookReceiver = new HookReceiver({
-      onEvent: (event, signal) => daemon?.ingestHookEvent(event, signal),
+      onEvent: (event, signal, delivery) =>
+        daemon?.ingestHookEvent(event, signal, delivery),
       pipePath: paths.pipePath,
       spoolDirectory: paths.spoolDirectory,
     });

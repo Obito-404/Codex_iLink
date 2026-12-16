@@ -26,7 +26,7 @@ import {
   parseDesktopNotificationClientId,
   type TerminalNotificationOrigin,
 } from "../bridge/desktop-notification-identity.ts";
-import type { HookDecision, HookEvent } from "../hooks/hook-receiver.ts";
+import type { HookDecision, HookDelivery, HookEvent } from "../hooks/hook-receiver.ts";
 import type { ThreadPermissionSettings } from "../codex/protocol.ts";
 import {
   ILinkError,
@@ -121,6 +121,7 @@ export class BridgeDaemon {
   readonly #options: BridgeDaemonOptions;
   #bridge: BridgeEngine | undefined;
   readonly #codexEventTasks = new Set<Promise<unknown>>();
+  readonly #liveStops = new Map<string, Promise<void>>();
   #terminalNotifier: DesktopNotifier | undefined;
   #outbox: OutboxWorker | undefined;
   #nextTransportMaintenanceAtMs = 0;
@@ -328,6 +329,7 @@ export class BridgeDaemon {
   async ingestHookEvent(
     event: HookEvent,
     signal = new AbortController().signal,
+    delivery: HookDelivery = "spool",
   ): Promise<HookDecision | void> {
     const controller = this.#options.state.getController();
     if (controller && event.capturedAtMs <= controller.boundAtMs) {
@@ -433,8 +435,8 @@ export class BridgeDaemon {
       threadId: event.sessionId,
       turnId: event.turnId,
     });
-    if (leaseStopped || observationStopped) evidence = "managed-desktop";
-    if (evidence === "managed-desktop") {
+    if (evidence === "unmatched" && (leaseStopped || observationStopped)) {
+      evidence = "managed-desktop";
       this.#options.state.putTerminalNotificationJob({ ...jobInput, evidence });
     }
     if (evidence === "unmatched") {
@@ -443,20 +445,21 @@ export class BridgeDaemon {
         threadId: event.sessionId,
         turnId: event.turnId,
       });
-      await this.#reconcileTerminalStop(
-        { ...event, turnId: event.turnId },
-        evidence,
-        0,
-        signal,
-      );
-      return;
     }
-    await this.#reconcileTerminalStop(
-      { ...event, turnId: event.turnId },
-      evidence,
-      0,
-      signal,
-    );
+    const key = JSON.stringify([event.sessionId, event.turnId]);
+    if (this.#liveStops.has(key)) return;
+    const stop = { ...event, turnId: event.turnId };
+    if (delivery === "spool") {
+      return this.#reconcileTerminalStop(stop, evidence, 0, signal);
+    }
+
+    // The Stop is durable. Acknowledge the pipe without making Desktop wait
+    // for thread/read or Windows presence. Polling retries deferred jobs.
+    if (this.#liveStops.size >= TERMINAL_NOTIFICATION_RECONCILE_BATCH_SIZE) return;
+    const task = this.#reconcileTerminalStop(stop, evidence, 0)
+      .catch(() => undefined)
+      .finally(() => { this.#liveStops.delete(key); });
+    this.#liveStops.set(key, task);
   }
 
   async stop(): Promise<void> {
@@ -506,11 +509,12 @@ export class BridgeDaemon {
   }
 
   async #waitForCodexEvents(timeoutMs: number): Promise<boolean> {
-    if (this.#codexEventTasks.size === 0) return true;
+    const tasks = [...this.#codexEventTasks, ...this.#liveStops.values()];
+    if (tasks.length === 0) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        Promise.all([...this.#codexEventTasks]).then(() => true),
+        Promise.all(tasks).then(() => true),
         new Promise<false>((resolve) => {
           timer = setTimeout(() => resolve(false), Math.max(0, timeoutMs));
         }),
@@ -602,7 +606,8 @@ export class BridgeDaemon {
           interruptedObservationCount < INTERRUPTED_CONFIRMATION_READS
             ? null
             : status;
-        if (confirmedStatus) {
+        if (confirmedStatus && (await this.#finishDesktopTurn(threadId, turnId))) {
+          if (signal?.aborted) return;
           const controller = this.#options.state.getController();
           const startedAtMs = terminalTurnStartedAtMs(turn?.startedAt);
           const heartbeat =
@@ -642,37 +647,8 @@ export class BridgeDaemon {
             );
           }
           if (signal?.aborted) return;
-          const releasedLease = this.#options.leases.releaseStoppedDesktop({
-            threadId,
-            turnId,
-          });
-          const releasedObservation =
-            this.#options.state.releaseStoppedDesktopTurnObservation({
-              threadId,
-              turnId,
-            });
-          if (releasedLease || releasedObservation) {
-            try {
-              await this.#bridge?.scheduleQueuedTurns();
-            } finally {
-              await this.#syncActiveTaskCount();
-            }
-            this.#options.state.deleteTerminalNotificationJob(threadId, turnId);
-            return;
-          }
-          const currentLease = this.#options.leases.getLease(threadId);
-          const currentObservation =
-            this.#options.state.getDesktopTurnObservation(threadId);
-          if (
-            (!currentLease ||
-              currentLease.owner !== "desktop" ||
-              currentLease.turnId !== turnId ||
-              currentLease.operationId !== turnId) &&
-            currentObservation?.turnId !== turnId
-          ) {
-            this.#options.state.deleteTerminalNotificationJob(threadId, turnId);
-            return;
-          }
+          this.#options.state.deleteTerminalNotificationJob(threadId, turnId);
+          return;
         }
         if (!turn) await ensureThread();
       } catch (error) {
@@ -693,6 +669,29 @@ export class BridgeDaemon {
       }
     }
     throw new Error("E_DESKTOP_STOP_NOT_DURABLE", { cause: lastError });
+  }
+
+  // Only called for a confirmed terminal turn. Both releases require its
+  // exact Stop. Notification retries must never keep that turn locked.
+  async #finishDesktopTurn(threadId: string, turnId: string): Promise<boolean> {
+    const { leases, state } = this.#options;
+    const expected = { threadId, turnId };
+    const released = leases.releaseStoppedDesktop(expected);
+    const cleared = state.releaseStoppedDesktopTurnObservation(expected);
+    if (released || cleared) {
+      try {
+        await this.#bridge?.scheduleQueuedTurns();
+      } finally {
+        await this.#syncActiveTaskCount();
+      }
+    }
+    const lease = leases.getLease(threadId);
+    return !(
+      (lease?.owner === "desktop" &&
+        lease.turnId === turnId &&
+        lease.operationId === turnId) ||
+      state.getDesktopTurnObservation(threadId)?.turnId === turnId
+    );
   }
 
   async #notifyTerminalOnce(
@@ -781,6 +780,7 @@ export class BridgeDaemon {
     signal?: AbortSignal,
   ): Promise<void> {
     if (signal?.aborted) return;
+    if (this.#liveStops.has(JSON.stringify([job.threadId, job.turnId]))) return;
     try {
       if (job.evidence === "managed-desktop") {
         this.#options.leases.markDesktopStop({

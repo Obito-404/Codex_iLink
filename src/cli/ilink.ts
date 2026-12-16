@@ -815,6 +815,8 @@ async function runInternalHook(argv: readonly string[]): Promise<number> {
 async function statusCommand(io: CliIo): Promise<number> {
   assertWindows();
   const status = await currentHostStatus();
+  const lastBlock = lastDesktopBlock(runtimePaths().logDirectory);
+  if (lastBlock) io.log(lastBlock);
   if (!status) {
     io.log("Bridge 未运行。");
     return 1;
@@ -829,6 +831,30 @@ async function statusCommand(io: CliIo): Promise<number> {
     return 1;
   }
   return 0;
+}
+
+const BLOCK_REASONS = new Map([
+  ["bridge", "微信正在使用这个会话"],
+  ["desktop", "还没有收到上一个桌面回合的结束信号"],
+  ["desktop-stopping", "已收到结束信号，尚未确认上一个桌面回合已结束"],
+  ["changed", "核验期间会话锁发生变化"],
+  ["missing-turn", "Codex 没有提供回合编号"],
+  ["storage", "暂时无法读写会话锁"],
+]);
+
+function lastDesktopBlock(logDirectory: string): string | undefined {
+  try {
+    const { atMs, reason } = JSON.parse(
+      readFileSync(join(logDirectory, "guard-last-block.json"), "utf8"),
+    );
+    const detail = BLOCK_REASONS.get(reason);
+    if (!detail || !Number.isSafeInteger(atMs)) return;
+    const age = Date.now() - atMs;
+    if (age < 0 || age > 24 * 60 * 60 * 1_000) return;
+    return `上次桌面消息被拦截（${new Date(atMs).toLocaleString()}），${detail}。该条消息未提交。`;
+  } catch {
+    return;
+  }
 }
 
 async function startupCommand(
@@ -1043,7 +1069,13 @@ function inspectGuardPlugin(
 ): DoctorCheck {
   let result: CodexCommandResult;
   try {
-    result = runCodex(codexExecutable, ["plugin", "list"]);
+    // Listing every remote marketplace can stall an otherwise local check.
+    result = runCodex(codexExecutable, [
+      "plugin", "list", "--marketplace", "codex-ilink",
+    ]);
+    if (result.status !== 0 && /unexpected argument .*--marketplace/u.test(result.stderr)) {
+      result = runCodex(codexExecutable, ["plugin", "list"]);
+    }
   } catch (error) {
     return {
       detail: `无法读取插件状态：${errorMessage(error)}`,

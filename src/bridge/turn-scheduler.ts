@@ -1,14 +1,20 @@
 import { createHash } from "node:crypto";
 
-import { CodexOutcomeUnknownError } from "../codex/protocol.ts";
+import { CodexOutcomeUnknownError, isThreadWriterConflict } from "../codex/protocol.ts";
 import type { SqliteTurnLeaseStore, TurnLease } from "../coordination/turn-lease.ts";
 import type { ILinkSession } from "../ilink/protocol.ts";
 import type { CodexTurnStarter } from "./bridge.ts";
 import { inboundReplyClientId } from "./inbox.ts";
 import type { DispatchIntent, OutboxItem, SqliteState } from "./sqlite-state.ts";
-import { inboundFailureText, parseDurableTurnInput } from "./turn-input.ts";
+import {
+  type DurableTurnInput,
+  inboundFailureText,
+  parseDurableTurnInput,
+  serializeDurableTurnInput,
+} from "./turn-input.ts";
 
 const MAX_ACTIVE_BRIDGE_TURNS = 3;
+const WRITER_WAIT_MS = 90_000;
 export const CODEX_OUTCOME_UNKNOWN_TEXT =
   "E_CODEX_OUTCOME_UNKNOWN：提交结果未知，请在 Desktop 查看后决定是否重发。";
 const CODEX_SUBMISSION_REJECTED_TEXT =
@@ -19,6 +25,10 @@ const MISSING_THREAD_TEXT =
   "原会话尚未写入 Codex 历史，已失效；请使用 new 重新创建并发送。";
 const CODEX_THREAD_RESUME_FAILED_TEXT =
   "❌ Codex 无法恢复目标任务，本条消息未执行。请在 Codex Desktop 确认任务可打开后重发。";
+const WRITER_WAIT_TEXT =
+  "原会话正在被另一个 Codex 进程占用。这条消息已排队，90 秒内释放会自动接续，请等后续回复。";
+const WRITER_CONFLICT_TEXT =
+  "❌ 等待原会话释放超时，本条消息未执行。若 Desktop 仍占用该会话，请等任务结束后从系统托盘完全退出，再在微信重发。";
 
 type SchedulerOptions = {
   beginTyping(turnId: string, contextToken: string): void;
@@ -43,10 +53,12 @@ type Candidate = {
   threadId: string;
 } & (
   | { kind: "inbound"; messageId: string; applyBinding(): void }
-  | { kind: "queued"; id: number }
+  | { kind: "queued"; id: number; createdAtMs: number; writerWaitUntilMs?: number }
 );
 
-type Outcome = "started" | "unknown" | "rejected" | "stale" | "blocked" | "queued";
+type Outcome =
+  | "started" | "unknown" | "rejected" | "stale" | "blocked" | "queued"
+  | "waiting-for-writer";
 
 /** Immediate and queued work share lease acquisition, thread setup, submission
  * and outcome handling. SQLite rechecks ownership and per-thread FIFO at commit. */
@@ -69,19 +81,42 @@ export class TurnScheduler {
       outcome = this.#busy(input.threadId) || state.peekQueuedTurn(input.threadId)
         ? "blocked"
         : await this.#tryStart(input);
-      if (outcome === "blocked" && !this.#options.isClosing()) {
+      if ((outcome === "blocked" || outcome === "waiting-for-writer") && !this.#options.isClosing()) {
+        const createdAtMs = now();
+        const waiting = outcome === "waiting-for-writer";
+        const outbox = waiting ? {
+          body: WRITER_WAIT_TEXT,
+          clientId: inboundReplyClientId(session.botId, input.messageId),
+          contextToken: input.contextToken,
+          createdAtMs,
+          targetUserId: session.controllerUserId,
+        } : undefined;
         const queued = state.enqueueInboundTurn({
           accountId: session.botId,
-          body: input.body,
+          body: waiting
+            ? serializeDurableTurnInput({
+                ...parseDurableTurnInput(input.body),
+                writerWaitUntilMs: createdAtMs + WRITER_WAIT_MS,
+              })
+            : input.body,
           contextToken: input.contextToken,
           controllerUserId: session.controllerUserId,
-          createdAtMs: now(),
+          createdAtMs,
           dedupeKey: input.dedupeKey,
           messageId: input.messageId,
+          ...(outbox ? { outbox } : {}),
           threadId: input.threadId,
         });
         if (!queued) return 0;
         input.applyBinding();
+        if (outbox) {
+          try {
+            await send(outbox.contextToken, outbox.body, outbox.clientId);
+          } catch {
+            // The outbox owns retries for the committed waiting notice.
+          }
+          return 1;
+        }
         await send(input.contextToken, `Queued #${queued.id}`);
         outcome = "queued";
       }
@@ -89,7 +124,7 @@ export class TurnScheduler {
       await this.drain();
       throw error;
     }
-    if (outcome === "started" || outcome === "blocked") return 0;
+    if (outcome === "started" || outcome === "blocked" || outcome === "waiting-for-writer") return 0;
     if (outcome !== "unknown") await this.drain();
     return outcome === "stale" ? 0 : 1;
   }
@@ -108,33 +143,38 @@ export class TurnScheduler {
     while (rescan && !isClosing()) {
       rescan = false;
       for (const queued of state.listQueuedTurns()) {
-        if (isClosing() || state.countActiveDispatches() >= MAX_ACTIVE_BRIDGE_TURNS) return;
-        if (this.#busy(queued.threadId)) continue;
+        if (isClosing()) return;
         const contextToken = queued.contextToken ||
           state.getILinkState(session.botId)?.contextToken;
         if (!contextToken) continue;
         const head = state.peekQueuedTurn(queued.threadId);
         if (head?.id !== queued.id || head.dedupeKey !== queued.dedupeKey) continue;
+        const candidate = { ...queued, contextToken, kind: "queued" as const };
+        let input: DurableTurnInput;
         try {
-          parseDurableTurnInput(queued.body);
+          input = parseDurableTurnInput(queued.body);
         } catch {
-          const outbox = state.rejectQueuedTurnWithOutbox({
-            dedupeKey: queued.dedupeKey,
-            queuedTurnId: queued.id,
-            threadId: queued.threadId,
-            outbox: {
-              body: inboundFailureText("invalid-media"),
-              clientId: queuedFailureClientId(queued.dedupeKey, "invalid-input"),
-              contextToken,
-              createdAtMs: now(),
-              targetUserId: session.controllerUserId,
-            },
-          });
-          if (outbox) await this.#finishRejection(queued.dedupeKey, outbox);
-          else rescan = true;
+          const rejected = await this.#rejectQueued(
+            candidate, "invalid-input", inboundFailureText("invalid-media"),
+          );
+          if (!rejected) {
+            rescan = true;
+          }
           continue;
         }
-        const result = await this.#tryStart({ ...queued, contextToken, kind: "queued" });
+        const waitUntilMs = input.writerWaitUntilMs;
+        if (waitUntilMs !== undefined && now() >= waitUntilMs) {
+          const rejected = await this.#rejectQueued(candidate, "writer-conflict", WRITER_CONFLICT_TEXT);
+          if (!rejected) {
+            rescan = true;
+          }
+          continue;
+        }
+        if (this.#busy(queued.threadId)) continue;
+        const result = await this.#tryStart({
+          ...candidate,
+          ...(waitUntilMs !== undefined ? { writerWaitUntilMs: waitUntilMs } : {}),
+        });
         if (result === "stale") rescan = true;
       }
     }
@@ -162,11 +202,30 @@ export class TurnScheduler {
       try {
         await ensureThread(input.threadId);
       } catch (error) {
-        if (!isClosing()) return await this.#rejectResume(input, lease, error);
+        if (!isClosing()) {
+          if (
+            isThreadWriterConflict(error) &&
+            (input.kind === "inbound" ||
+              now() < (input.writerWaitUntilMs ?? input.createdAtMs + WRITER_WAIT_MS))
+          ) {
+            return leases.release(lease) ? "waiting-for-writer" : "stale";
+          }
+          return await this.#rejectResume(
+            input,
+            lease,
+            isThreadWriterConflict(error) ? "writer-conflict" :
+              isMissingThreadError(error) ? "missing-thread" : "resume-failed",
+          );
+        }
       }
       if (isClosing()) {
         leases.release(lease);
         return "blocked";
+      }
+      if (input.kind === "queued" && input.writerWaitUntilMs !== undefined &&
+          now() >= input.writerWaitUntilMs) {
+        void this.#options.codex.unsubscribeThread?.(input.threadId).catch(() => undefined);
+        return await this.#rejectResume(input, lease, "writer-conflict");
       }
 
       const common = {
@@ -206,14 +265,18 @@ export class TurnScheduler {
     }
   }
 
-  async #rejectResume(input: Candidate, lease: TurnLease, error: unknown): Promise<Outcome> {
+  async #rejectResume(
+    input: Candidate,
+    lease: TurnLease,
+    reason: "missing-thread" | "resume-failed" | "writer-conflict",
+  ): Promise<Outcome> {
     const { leases, now, session, state } = this.#options;
-    const missing = isMissingThreadError(error);
     const outbox = {
-      body: missing ? MISSING_THREAD_TEXT : CODEX_THREAD_RESUME_FAILED_TEXT,
+      body: reason === "missing-thread" ? MISSING_THREAD_TEXT :
+        reason === "writer-conflict" ? WRITER_CONFLICT_TEXT : CODEX_THREAD_RESUME_FAILED_TEXT,
       clientId: input.kind === "inbound"
         ? inboundReplyClientId(session.botId, input.messageId)
-        : queuedFailureClientId(input.dedupeKey, missing ? "missing-thread" : "resume-failed"),
+        : queuedFailureClientId(input.dedupeKey, reason),
       contextToken: input.contextToken,
       createdAtMs: now(),
       targetUserId: session.controllerUserId,
@@ -240,11 +303,34 @@ export class TurnScheduler {
       throw failure;
     }
     if (!item) return "stale";
-    if (missing && state.getBinding(now())?.threadId === input.threadId) {
+    if (reason === "missing-thread" && state.getBinding(now())?.threadId === input.threadId) {
       state.clearNavigationRoutes();
     }
     await this.#finishRejection(input.dedupeKey, item);
     return "rejected";
+  }
+
+  async #rejectQueued(
+    input: Extract<Candidate, { kind: "queued" }>,
+    reason: "invalid-input" | "writer-conflict",
+    text: string,
+  ): Promise<boolean> {
+    const { now, session, state } = this.#options;
+    const item = state.rejectQueuedTurnWithOutbox({
+      dedupeKey: input.dedupeKey,
+      queuedTurnId: input.id,
+      threadId: input.threadId,
+      outbox: {
+        body: text,
+        clientId: queuedFailureClientId(input.dedupeKey, reason),
+        contextToken: input.contextToken,
+        createdAtMs: now(),
+        targetUserId: session.controllerUserId,
+      },
+    });
+    if (!item) return false;
+    await this.#finishRejection(input.dedupeKey, item);
+    return true;
   }
 
   async #submit(dispatch: DispatchIntent, lease: TurnLease): Promise<Outcome> {
@@ -312,7 +398,7 @@ function isMissingThreadError(error: unknown): boolean {
 
 function queuedFailureClientId(
   dedupeKey: string,
-  reason: "invalid-input" | "missing-thread" | "resume-failed",
+  reason: "invalid-input" | "missing-thread" | "resume-failed" | "writer-conflict",
 ): string {
   const identity = createHash("sha256")
     .update(dedupeKey, "utf8")

@@ -27,6 +27,7 @@ import {
   CodexOutcomeUnknownError,
   CodexRuntime,
 } from "../src/codex/codex-runtime.ts";
+import { AppServerRpcError } from "../src/codex/protocol.ts";
 import { SqliteTurnLeaseStore } from "../src/coordination/turn-lease.ts";
 import {
   InboundMediaError,
@@ -4296,6 +4297,130 @@ test("a resume failure atomically reports not executed without leaving recoverab
     rmSync(directory, { force: true, recursive: true });
   }
 });
+
+for (const expires of [false, true]) {
+  test(
+    expires ? "a writer wait expires after restart without running the reply" :
+      "a notification reply survives a writer conflict and resumes the original session once",
+    async (t) => {
+      const directory = mkdtempSync(join(tmpdir(), "codex-ilink-writer-wait-"));
+      const databasePath = join(directory, "state.sqlite");
+      const state = new SqliteState(databasePath);
+      const leases = new SqliteTurnLeaseStore(databasePath);
+      t.after(() => {
+        leases.close();
+        state.close();
+        rmSync(directory, { force: true, recursive: true });
+      });
+      state.bindController({ accountId: "bot-a", boundAtMs: 1, userId: "controller-a" });
+      state.putNotificationRoute({
+        deliveredAtMs: 5_000,
+        eventId: "completed-desktop-task",
+        expiresAtMs: 12_000,
+        threadId: "thread-from-notification",
+      });
+      const sent: SendInput[] = [];
+      const started: Array<{ threadId: string; text: string }> = [];
+      const unsubscribed: string[] = [];
+      const resumed: string[] = [];
+      let desktopHasWriter = true;
+      let nowMs = 6_000;
+      let nextId = 1;
+      const createBridge = (id: string) => new BridgeEngine({
+        bridgeInstanceId: id,
+        codex: {
+          async resumeThread(threadId) {
+            resumed.push(threadId);
+            if (desktopHasWriter) {
+              throw new AppServerRpcError(-32600, `thread ${threadId} already has an active writer`);
+            }
+            return { thread: { id: threadId } };
+          },
+          async startTurn({ threadId, text }) {
+            started.push({ threadId, text });
+            return { turn: { id: "same-session-turn" } };
+          },
+          async unsubscribeThread(threadId) { unsubscribed.push(threadId); },
+          async readThread({ threadId }) {
+            return {
+              thread: {
+                id: threadId,
+                status: { type: "idle" },
+                turns: [{
+                  id: "same-session-turn",
+                  status: "completed",
+                  items: [{
+                    phase: "final_answer",
+                    type: "agentMessage",
+                    text: "In the original session",
+                  }],
+                }],
+              },
+            };
+          },
+        },
+        ilink: {
+          async sendText(input) {
+            assert.equal(state.getOutbox(input.clientId)?.status, "pending");
+            sent.push(input);
+            return { accepted: true, clientId: input.clientId };
+          },
+        },
+        leases,
+        mainThreadId: "unrelated-main-thread",
+        newId: () => `writer-wait-${String(nextId++)}`,
+        now: () => nowMs,
+        session,
+        state,
+      });
+      let bridge = createBridge("before-restart");
+      t.after(() => bridge.close());
+      const message = textMessage(611, "continue this task");
+      await bridge.ingestBatch({ cursor: "before", messages: [message] });
+      const queued = state.peekQueuedTurn("thread-from-notification");
+      assert.ok(queued);
+      assert.equal(parseDurableTurnInput(queued.body).writerWaitUntilMs, 96_000);
+      assert.match(sent[0]?.text ?? "", /已排队/u);
+      assert.equal(state.listInboundMessages()[0]?.body, null);
+      assert.equal(state.countActiveDispatches(), 0);
+      assert.equal(leases.getLease("thread-from-notification"), null);
+      assert.equal(started.length, 0);
+      bridge.close();
+      bridge = createBridge("after-restart");
+      nowMs = 15_000;
+      await bridge.scheduleQueuedTurns();
+      assert.equal(state.countQueuedTurns(), 1);
+      assert.equal(started.length, 0);
+      assert.equal(sent.length, 1);
+      assert.ok(resumed.every((threadId) => threadId === "thread-from-notification"));
+
+      desktopHasWriter = false;
+      nowMs = expires ? 96_001 : 20_000;
+      const resumesBeforeRelease = resumed.length;
+      await bridge.scheduleQueuedTurns();
+      await bridge.ingestBatch({ cursor: "redelivery", messages: [message] });
+      assert.equal(state.countQueuedTurns(), 0);
+      if (expires) {
+        assert.equal(started.length, 0);
+        assert.equal(resumed.length, resumesBeforeRelease);
+        assert.equal(sent.length, 2);
+        assert.match(sent[1]?.text ?? "", /等待原会话释放超时，本条消息未执行/u);
+        assert.equal(leases.getLease("thread-from-notification"), null);
+      } else {
+        assert.deepEqual(started, [{ threadId: "thread-from-notification", text: "continue this task" }]);
+        await bridge.ingestCodexEvent({
+          method: "turn/completed",
+          params: {
+            threadId: "thread-from-notification",
+            turn: { id: "same-session-turn", status: "completed" },
+          },
+        });
+        assert.deepEqual(unsubscribed, ["thread-from-notification"]);
+        assert.equal(sent[1]?.text, "In the original session");
+      }
+    },
+  );
+}
 
 test("a stale in-memory inbound cannot run after another Bridge rejects it", async () => {
   const directory = mkdtempSync(join(tmpdir(), "codex-ilink-stale-inbound-"));

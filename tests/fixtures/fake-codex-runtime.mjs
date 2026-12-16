@@ -244,6 +244,15 @@ lines.on("line", (line) => {
     return;
   }
 
+  if (message.method === "thread/unsubscribe") {
+    if (!hasExactKeys(message.params, ["threadId"])) {
+      rejectUnexpectedParams(message);
+      return;
+    }
+    respond(message.id, { status: "unsubscribed" });
+    return;
+  }
+
   if (message.method === "thread/name/set") {
     if (!hasExactKeys(message.params, ["name", "threadId"])) {
       rejectUnexpectedParams(message);

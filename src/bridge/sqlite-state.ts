@@ -1000,6 +1000,7 @@ export class SqliteState {
     createdAtMs: number;
     dedupeKey: string;
     messageId: string;
+    outbox?: PendingOutboxInput;
     threadId: string;
   }): QueuedTurn | null {
     return this.#transaction(() => {
@@ -1030,6 +1031,7 @@ export class SqliteState {
       ) {
         throw new Error("inbound queue admission lost ownership");
       }
+      if (input.outbox) this.enqueueOutbox(input.outbox);
       return queued;
     });
   }

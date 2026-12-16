@@ -10,6 +10,7 @@ export type DurableTurnInput = {
   attachments: DurableTurnAttachment[];
   text: string;
   version: 1;
+  writerWaitUntilMs?: number;
 };
 
 export type DurableInboundFailureCode =
@@ -78,6 +79,11 @@ function assertDurableTurnInput(value: unknown): asserts value is DurableTurnInp
     throw invalidTurnInput();
   }
   if (!Array.isArray(value.attachments)) throw invalidTurnInput();
+  if (value.writerWaitUntilMs !== undefined &&
+      (typeof value.writerWaitUntilMs !== "number" ||
+        !Number.isSafeInteger(value.writerWaitUntilMs) || value.writerWaitUntilMs < 0)) {
+    throw invalidTurnInput();
+  }
   if (value.text.trim().length === 0 && value.attachments.length === 0) {
     throw invalidTurnInput();
   }

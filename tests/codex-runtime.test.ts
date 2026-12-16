@@ -1011,6 +1011,30 @@ test("a freshly started thread can run its first turn without an impossible resu
   }
 });
 
+test("a thread is subscribed again before use after releasing its App Server subscription", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "codex-ilink-resubscribe-"));
+  t.after(() => rmSync(directory, { force: true, recursive: true }));
+  const countPath = join(directory, "resume-count");
+  const runtime = await CodexRuntime.create({
+    bridgeInstanceId: "bridge-instance-subscriptions",
+    command: [process.execPath, fakeRuntime, "--count-method", "thread/resume", countPath],
+  });
+  try {
+    const threadId = "thread-with-writer";
+    await runtime.ensureThread(threadId);
+    assert.equal(readFileSync(countPath, "utf8"), "1");
+    await Promise.all([
+      runtime.unsubscribeThread(threadId),
+      runtime.ensureThread(threadId),
+    ]);
+    assert.equal(readFileSync(countPath, "utf8"), "2");
+    await runtime.ensureThread(threadId);
+    assert.equal(readFileSync(countPath, "utf8"), "2");
+  } finally {
+    runtime.close();
+  }
+});
+
 test("turn submission carries the durable client id without configuration overrides", async () => {
   const runtime = await CodexRuntime.create({
     bridgeInstanceId: "bridge-instance-turn",

@@ -12,6 +12,12 @@ export class AppServerRpcError extends Error {
   }
 }
 
+export function isThreadWriterConflict(error: unknown): boolean {
+  return error instanceof AppServerRpcError &&
+    (error.code === -32600 || error.code === -32603) &&
+    /\bthread [a-z0-9-]+ already has an active writer\b/iu.test(error.message);
+}
+
 export class CodexOutcomeUnknownError extends Error {
   readonly kind = "outcome-unknown";
   readonly method: string;

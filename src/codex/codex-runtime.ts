@@ -145,6 +145,7 @@ export class CodexRuntime {
   #detachConnectionEvents: (() => void) | undefined;
   readonly #eventListeners = new Set<AppServerEventListener>();
   readonly #loadedThreadIds = new Set<string>();
+  readonly #threadUnsubscriptions = new Map<string, Promise<void>>();
   readonly #controlRouters = new Map<string, ControlRouter>();
   readonly #controlRouterTombstoneTtlMs: number;
   readonly #controlRouterTimeoutMs: number;
@@ -300,6 +301,8 @@ export class CodexRuntime {
   }
 
   async resumeThread(threadId: string): Promise<ThreadResumeResult> {
+    const unsubscribing = this.#threadUnsubscriptions.get(threadId);
+    if (unsubscribing) await unsubscribing;
     const result = (await this.#requestSafely("thread/resume", {
       developerInstructions: ILINK_DEVELOPER_INSTRUCTIONS,
       threadId,
@@ -357,6 +360,8 @@ export class CodexRuntime {
   }
 
   async ensureThread(threadId: string): Promise<void> {
+    const unsubscribing = this.#threadUnsubscriptions.get(threadId);
+    if (unsubscribing) await unsubscribing;
     if (
       this.#connection.isTerminated() ||
       this.#reconnectRequired === this.#connection
@@ -367,6 +372,29 @@ export class CodexRuntime {
       return;
     }
     await this.resumeThread(threadId);
+  }
+
+  async unsubscribeThread(threadId: string): Promise<void> {
+    const existing = this.#threadUnsubscriptions.get(threadId);
+    if (existing) return existing;
+    if (this.#closed || !this.#loadedThreadIds.has(threadId)) return;
+    const connection = this.#connection;
+    const pending = (async () => {
+      try {
+        await connection.request("thread/unsubscribe", { threadId });
+      } catch {
+        // A dropped connection or older runtime can reject unsubscribe.
+        // The next turn can safely subscribe again.
+      } finally {
+        if (this.#connection === connection) this.#loadedThreadIds.delete(threadId);
+      }
+    })();
+    this.#threadUnsubscriptions.set(threadId, pending);
+    try {
+      await pending;
+    } finally {
+      this.#threadUnsubscriptions.delete(threadId);
+    }
   }
 
   async startTurn(input: {
@@ -570,6 +598,9 @@ export class CodexRuntime {
   #attachConnectionEvents(connection: AppServerConnection): void {
     this.#detachConnectionEvents = connection.onEvent((event) => {
       if (this.#connection !== connection || this.#closed) return;
+      if (event.method === "thread/closed" && typeof event.params.threadId === "string") {
+        this.#loadedThreadIds.delete(event.params.threadId);
+      }
       if (this.#handleControlRouterEvent(connection, event)) return;
       const forwarded = this.#ownServerRequest(connection, event);
       for (const listener of this.#eventListeners) listener(forwarded);

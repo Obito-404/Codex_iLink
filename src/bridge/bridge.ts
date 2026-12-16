@@ -64,6 +64,7 @@ import type {
 } from "../ilink/protocol.ts";
 import {
   CodexOutcomeUnknownError,
+  isThreadWriterConflict,
   type ThreadPermissionSettings,
 } from "../codex/protocol.ts";
 import type { SendTypingInput } from "../ilink/ilink-client.ts";
@@ -162,6 +163,7 @@ export type CodexTurnStarter = {
     settings: { effort?: string; model?: string },
   ): Promise<Record<string, unknown>>;
   unarchiveThread?(threadId: string): Promise<Record<string, unknown>>;
+  unsubscribeThread?(threadId: string): Promise<void>;
   startTurn(input: {
     attachments?: readonly DurableTurnAttachment[];
     clientUserMessageId: string;
@@ -575,6 +577,12 @@ export class BridgeEngine {
       }).outbox;
     } else if (dispatch.completedAtMs === null) {
       this.#state.markDispatchCompleted(dispatch.operationId, turnId, this.#now());
+    }
+    if (
+      this.#codex.unsubscribeThread &&
+      !this.#threadHasPendingWork(threadId)
+    ) {
+      void this.#codex.unsubscribeThread(threadId).catch(() => undefined);
     }
     this.#removeDetachedAttachmentSnapshots(attachmentIntents, finalOutbox);
     await this.#inbox.cleanupMedia(dispatch.dedupeKey);
@@ -2982,9 +2990,13 @@ function controlFailureReply(
   error: unknown,
   fallback: string,
 ): ControlReplyResult {
+  const writerBusy =
+    "目标会话正被另一个 Codex 进程占用。若是 Desktop，请等任务结束后从系统托盘完全退出，再试一次。";
   return {
     ok: false,
-    reply: error instanceof ControlCommandRejected ? error.reply : fallback,
+    reply: error instanceof ControlCommandRejected
+      ? error.reply
+      : isThreadWriterConflict(error) ? writerBusy : fallback,
   };
 }
 

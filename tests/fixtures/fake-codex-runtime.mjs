@@ -149,6 +149,31 @@ lines.on("line", (line) => {
 
   if (message.method === "initialized") return;
 
+  if (message.method === "project/list") {
+    if (process.argv.includes("--no-project-list")) {
+      respondError(message.id, -32601, "Method not found");
+      return;
+    }
+    if (process.argv.includes("--unknown-project-variant")) {
+      respondError(message.id, -32600, "Invalid request: unknown variant `project/list`, expected one of `thread/list`");
+      return;
+    }
+    if (process.argv.includes("--project-list-error")) {
+      respondError(message.id, -32603, "Project store unavailable");
+      return;
+    }
+    const cursor = message.params?.cursor;
+    respond(message.id, {
+      data: [{
+        id: cursor ? "second" : "first",
+        name: cursor ? "Second" : "First",
+        roots: [{ path: cursor ? "D:\\Second" : "D:\\First" }],
+      }],
+      nextCursor: cursor ? null : "next-projects",
+    });
+    return;
+  }
+
   if (message.method === "thread/list") {
     const blockedNames = new Set([
       "CODEX_API_KEY",

@@ -7,8 +7,55 @@ import test from "node:test";
 import {
   desktopGlobalStatePath,
   parseDesktopProjects,
+  readCurrentDesktopProjects,
   readDesktopProjects,
 } from "../src/windows/desktop-projects.ts";
+
+test("the live project catalog takes precedence over legacy JSON on each read", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "codex-ilink-desktop-projects-"));
+  t.after(() => rmSync(directory, { force: true, recursive: true }));
+  const legacyPath = join(directory, ".codex-global-state.json");
+  writeFileSync(legacyPath, JSON.stringify({
+    "electron-saved-workspace-roots": ["D:\\Stale"],
+  }));
+  const seen: (string | undefined)[] = [];
+  const result = await readCurrentDesktopProjects(async (cursor) => {
+    seen.push(cursor);
+    if (cursor === "second") {
+      return {
+        data: [{ id: "b", name: "Second", roots: [{ path: "D:\\Second" }] }],
+        nextCursor: null,
+      };
+    }
+    return {
+      data: [
+        { id: "none", name: "No local path", roots: [] },
+        {
+          id: "a",
+          name: "New Desktop project",
+          roots: [{ path: "D:\\New" }, { path: "d:/another/" }],
+        },
+      ],
+      nextCursor: "second",
+    };
+  }, legacyPath);
+  assert.deepEqual(seen, [undefined, "second"]);
+  assert.deepEqual(result, [
+    { cwd: "D:\\New", id: "a", name: "New Desktop project", roots: ["D:\\New", "d:\\another"] },
+    { cwd: "D:\\Second", id: "b", name: "Second", roots: ["D:\\Second"] },
+  ]);
+  assert.deepEqual(
+    await readCurrentDesktopProjects(async () => ({ data: [], nextCursor: null }), legacyPath),
+    [],
+  );
+  assert.deepEqual(await readCurrentDesktopProjects(async () => null, legacyPath), [
+    { cwd: "D:\\Stale", name: "Stale" },
+  ]);
+  await assert.rejects(
+    readCurrentDesktopProjects(async () => ({ data: [], nextCursor: "cycle" }), legacyPath),
+    /E_DESKTOP_PROJECT_CURSOR_CYCLE/u,
+  );
+});
 
 test("Desktop saved workspace roots define the project set, order, and names", () => {
   assert.deepEqual(

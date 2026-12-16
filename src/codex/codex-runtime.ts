@@ -3,12 +3,13 @@ import {
   type AppServerConnectionOptions,
 } from "./app-server-connection.ts";
 import type { DurableTurnAttachment } from "../bridge/turn-input.ts";
-import { CodexOutcomeUnknownError } from "./protocol.ts";
+import { AppServerRpcError, CodexOutcomeUnknownError } from "./protocol.ts";
 import type {
   AppServerEvent,
   AppServerEventListener,
   JsonObject,
   ModelListResult,
+  ProjectListResult,
   ThreadArchiveResult,
   ThreadListResult,
   ThreadPermissionSettings,
@@ -184,13 +185,39 @@ export class CodexRuntime {
   async listThreads(
     input: { archived?: boolean; cursor?: string | null } = {},
   ): Promise<ThreadListResult> {
-    const params: JsonObject = {};
+    // Desktop uses indexed metadata. Reading rollouts can reintroduce stale
+    // copies and older timestamps from before a thread was moved or renamed.
+    const params: JsonObject = {
+      currentAccountOnly: true,
+      sortKey: "updated_at",
+      useStateDbOnly: true,
+    };
     if (input.archived !== undefined) params.archived = input.archived;
     if (input.cursor !== undefined) params.cursor = input.cursor;
     return (await this.#requestSafely(
       "thread/list",
       params,
     )) as ThreadListResult;
+  }
+
+  async listProjects(cursor?: string): Promise<ProjectListResult | null> {
+    try {
+      return await this.#requestSafely(
+        "project/list",
+        cursor === undefined ? {} : { cursor },
+      ) as ProjectListResult;
+    } catch (error) {
+      if (
+        cursor === undefined &&
+        error instanceof AppServerRpcError &&
+        (error.code === -32601 ||
+          (error.code === -32600 &&
+            error.message.startsWith("Invalid request: unknown variant `project/list`,")))
+      ) {
+        return null;
+      }
+      throw error;
+    }
   }
 
   async readThread(input: {

@@ -19,7 +19,7 @@ import { desktopCodexAppServerCommand } from "./desktop-codex.ts";
 import { unprotectForCurrentUser } from "./dpapi.ts";
 import {
   desktopGlobalStatePath,
-  readDesktopProjects,
+  readCurrentDesktopProjects,
 } from "./desktop-projects.ts";
 import { readDesktopPermissionSelection } from "./desktop-permissions.ts";
 import {
@@ -420,11 +420,12 @@ export async function runWindowsHost(
 
     const bridgeInstanceId = randomUUID();
     leases = new SqliteTurnLeaseStore(paths.stateDatabasePath);
-    codex = await CodexRuntime.create({
+    const runtime = await CodexRuntime.create({
       bridgeInstanceId,
       command: desktopCodexAppServerCommand(environment),
       environment,
     });
+    codex = runtime;
     const ilink = new ILinkClient({
       onAuthExpired: ({ pausedUntilMs }) => {
         ilinkAuthPausedUntilMs = pausedUntilMs;
@@ -458,7 +459,10 @@ export async function runWindowsHost(
       inboxDirectory: paths.inboxDirectory,
       leases,
       listProjects: () =>
-        readDesktopProjects(desktopGlobalStatePath(environment)),
+        readCurrentDesktopProjects(
+          (cursor) => runtime.listProjects(cursor),
+          desktopGlobalStatePath(environment),
+        ),
       media,
       newThreadPermissions: () =>
         readDesktopPermissionSelection(

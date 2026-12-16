@@ -104,11 +104,17 @@ export function paginateThreads(
     mainThreadId?: string | null;
     page: number;
     projectCwd: string | null;
+    projectId?: string;
+    projectRoots?: readonly string[];
   },
 ): ThreadCatalogPage {
   const inboxKey = pathKey(options.inboxCwd);
-  const selectedProjectKey =
-    options.projectCwd === null ? null : pathKey(options.projectCwd);
+  const selectedRoots = new Set(
+    (options.projectRoots ?? (options.projectCwd ? [options.projectCwd] : []))
+      .map(pathKey),
+  );
+  // Old runtimes may return multiple rollout copies of the same session.
+  const newestById = new Map<string, Record<string, unknown>>();
   const matchingThreads: ThreadCatalogEntry[] = [];
 
   for (const rawList of rawThreadLists) {
@@ -117,23 +123,35 @@ export function paginateThreads(
       if (id === null || id === options.mainThreadId) {
         continue;
       }
-
-      const rawCwd = stringField(thread, "cwd");
-      const cwd = rawCwd === null ? null : normalizeWindowsPath(rawCwd);
-      const cwdKey = cwd === null || pathKey(cwd) === inboxKey ? null : pathKey(cwd);
-      if (cwdKey !== selectedProjectKey) {
-        continue;
+      const previous = newestById.get(id);
+      if (!previous ||
+          (numberField(thread, "updatedAt") ?? 0) > (numberField(previous, "updatedAt") ?? 0)) {
+        newestById.set(id, thread);
       }
-
-      matchingThreads.push({
-        archived: options.archived,
-        cwd,
-        id,
-        status: threadStatus(thread),
-        title: stringField(thread, "name") ?? stringField(thread, "preview"),
-        updatedAt: numberField(thread, "updatedAt") ?? 0,
-      });
     }
+  }
+
+  for (const [id, thread] of newestById) {
+    const rawCwd = stringField(thread, "cwd");
+    const cwd = rawCwd === null ? null : normalizeWindowsPath(rawCwd);
+    const cwdKey = cwd === null || pathKey(cwd) === inboxKey ? null : pathKey(cwd);
+    const projectId = stringField(thread, "projectId");
+    if (options.projectCwd === null) {
+      if (cwdKey !== null || projectId !== null) continue;
+    } else if (options.projectId !== undefined && projectId !== null) {
+      if (projectId !== options.projectId) continue;
+    } else if (cwdKey === null || !selectedRoots.has(cwdKey)) {
+      continue;
+    }
+
+    matchingThreads.push({
+      archived: options.archived,
+      cwd,
+      id,
+      status: threadStatus(thread),
+      title: stringField(thread, "name") ?? stringField(thread, "preview"),
+      updatedAt: numberField(thread, "updatedAt") ?? 0,
+    });
   }
 
   matchingThreads.sort(

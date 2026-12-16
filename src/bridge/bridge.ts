@@ -96,7 +96,9 @@ export type { InboundMediaPort } from "./inbox.ts";
 
 export type ProjectNavigationEntry = {
   cwd: string;
+  id?: string;
   name: string;
+  roots?: readonly string[];
 };
 
 type ControlReplyResult = {
@@ -1471,13 +1473,17 @@ export class BridgeEngine {
     ].join("\n");
   }
 
-  async #refreshProjectSnapshot(): Promise<readonly ProjectNavigationEntry[]> {
+  async #readProjects(): Promise<readonly ProjectNavigationEntry[]> {
     if (!this.#inboxDirectory || !this.#listProjects) {
       throw new Error("project navigation is not configured");
     }
-    const projects = [...(await this.#listProjects())].filter(
+    return (await this.#listProjects()).filter(
       (project) => !sameWindowsPath(project.cwd, this.#inboxDirectory ?? ""),
     );
+  }
+
+  async #refreshProjectSnapshot(): Promise<readonly ProjectNavigationEntry[]> {
+    const projects = await this.#readProjects();
     const nowMs = this.#now();
     this.#state.replaceProjectSnapshot({
       createdAtMs: nowMs,
@@ -1488,18 +1494,19 @@ export class BridgeEngine {
   }
 
   async #selectProjectReply(index: number): Promise<string> {
-    let snapshot = this.#state.getProjectSnapshot(this.#now());
-    if (!snapshot) {
-      await this.#refreshProjectSnapshot();
-      snapshot = this.#state.getProjectSnapshot(this.#now());
-    }
-    if (!snapshot) throw new Error("project snapshot was not created");
-    const projectPath = snapshot.projects[index - 1];
-    if (!projectPath) {
+    const snapshot = this.#state.getProjectSnapshot(this.#now());
+    const projects = snapshot
+      ? await this.#readProjects()
+      : await this.#refreshProjectSnapshot();
+    const listedPath = snapshot?.projects[index - 1];
+    const project = snapshot
+      ? projects.find(({ cwd }) => listedPath !== undefined && sameWindowsPath(cwd, listedPath))
+      : projects[index - 1];
+    if (!project) {
       throw new ControlCommandRejected("项目编号无效，请按 p 当前列表选择。");
     }
-    this.#state.selectProjectForNavigation(projectPath);
-    return `已选择项目：${projectDisplayName(projectPath)}\n已退出原会话；使用 s 查看或 new 新建。`;
+    this.#state.selectProjectForNavigation(project.cwd);
+    return `已选择项目：${project.name}\n已退出原会话，请用 s 查看会话或用 new 新建。`;
   }
 
   async #sessionListReply(
@@ -1523,11 +1530,10 @@ export class BridgeEngine {
       archived = previous.archived;
       pageNumber = previous.page + 1;
     }
-    const { currentProject, page } = await this.#refreshSessionSnapshot(
+    const { projectName: scope, page } = await this.#refreshSessionSnapshot(
       archived,
       pageNumber,
     );
-    const scope = projectDisplayName(currentProject);
     if (page.items.length === 0) {
       return `${archived ? "归档会话" : "会话"} · ${scope}\n暂无会话。`;
     }
@@ -1548,13 +1554,22 @@ export class BridgeEngine {
       throw new Error("session navigation is not configured");
     }
     const currentProject = this.#state.getBridgeSettings().selectedProjectPath;
-    const rawPages = await this.#listThreadPages(archived);
+    const [rawPages, projects] = await Promise.all([
+      this.#listThreadPages(archived),
+      currentProject && this.#listProjects ? this.#readProjects() : [],
+    ]);
+    const project = currentProject
+      ? projects.find(({ cwd }) => sameWindowsPath(cwd, currentProject)) ??
+        projects.find(({ roots }) => roots?.some((root) => sameWindowsPath(root, currentProject)))
+      : undefined;
     const page = paginateThreads(rawPages, {
       archived,
       inboxCwd: this.#inboxDirectory,
       mainThreadId: this.#mainThreadId ?? null,
       page: pageNumber,
       projectCwd: currentProject,
+      ...(project?.id ? { projectId: project.id } : {}),
+      ...(project?.roots ? { projectRoots: project.roots } : {}),
     });
     const nowMs = this.#now();
     this.#state.replaceSessionSnapshot({
@@ -1570,7 +1585,7 @@ export class BridgeEngine {
         threadId: thread.id,
       })),
     });
-    return { currentProject, page };
+    return { projectName: project?.name ?? projectDisplayName(currentProject), page };
   }
 
   async #enterSessionReply(index: number): Promise<string> {

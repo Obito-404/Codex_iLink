@@ -2,9 +2,13 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { win32 } from "node:path";
 
+import type { ProjectListResult } from "../codex/protocol.ts";
+
 export type DesktopProject = {
   cwd: string;
+  id?: string;
   name: string;
+  roots?: readonly string[];
 };
 
 const MAX_DESKTOP_PROJECT_STATE_BYTES = 1024 * 1024;
@@ -16,6 +20,52 @@ export function desktopGlobalStatePath(
   const codexHome = configuredHome ||
     win32.join(environment.USERPROFILE ?? homedir(), ".codex");
   return win32.join(codexHome, ".codex-global-state.json");
+}
+
+export async function readCurrentDesktopProjects(
+  listPage: (cursor?: string) => Promise<ProjectListResult | null>,
+  legacyPath: string,
+): Promise<DesktopProject[]> {
+  const projects: DesktopProject[] = [];
+  const paths = new Set<string>();
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await listPage(cursor);
+    if (page === null && cursor === undefined) return readDesktopProjects(legacyPath);
+    if (
+      !page || !Array.isArray(page.data) ||
+      (page.nextCursor !== null && typeof page.nextCursor !== "string")
+    ) {
+      throw new Error("E_DESKTOP_PROJECT_LIST_INVALID");
+    }
+    for (const project of page.data) {
+      if (!isRecord(project) || typeof project.id !== "string" ||
+          !project.id || !Array.isArray(project.roots)) {
+        throw new Error("E_DESKTOP_PROJECT_LIST_INVALID");
+      }
+      const roots = project.roots.map((root) => {
+        const path = isRecord(root) ? normalizeProjectPath(root.path) : null;
+        if (!path) throw new Error("E_DESKTOP_PROJECT_LIST_INVALID");
+        return path;
+      });
+      // WeChat navigates directory-backed projects and uses the first root for
+      // new sessions. Keep distinct roots available when projects overlap.
+      const cwd = roots.find((path) => !paths.has(pathKey(path)));
+      if (!cwd) continue;
+      paths.add(pathKey(cwd));
+      const label = typeof project.name === "string" ? project.name.trim() : "";
+      const name = label && !/[\\/\u0000-\u001f\u007f]/u.test(label)
+        ? label : win32.basename(cwd) || cwd;
+      projects.push({ cwd, id: project.id, name, roots });
+    }
+    if (page.nextCursor === null) return projects;
+    if (seenCursors.has(page.nextCursor)) {
+      throw new Error("E_DESKTOP_PROJECT_CURSOR_CYCLE");
+    }
+    seenCursors.add(page.nextCursor);
+    cursor = page.nextCursor;
+  }
 }
 
 export function readDesktopProjects(primaryPath: string): DesktopProject[] {

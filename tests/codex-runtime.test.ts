@@ -788,10 +788,41 @@ test("thread list forwards only public archive pagination fields", async () => {
     const fixture = listed.fixture as { threadListParams: unknown };
     assert.deepEqual(fixture.threadListParams, {
       archived: true,
+      currentAccountOnly: true,
       cursor: "next-page",
+      sortKey: "updated_at",
+      useStateDbOnly: true,
     });
   } finally {
     runtime.close();
+  }
+});
+
+test("project listing uses App Server pagination and falls back only when the method is unavailable", async () => {
+  for (const mode of ["", "--no-project-list", "--unknown-project-variant", "--project-list-error"]) {
+    const runtime = await CodexRuntime.create({
+      bridgeInstanceId: "bridge-instance-project-list",
+      command: [process.execPath, fakeRuntime, ...(mode ? [mode] : [])],
+    });
+    try {
+      if (mode === "--project-list-error") {
+        await assert.rejects(runtime.listProjects(), /Project store unavailable/u);
+      } else if (mode) {
+        assert.equal(await runtime.listProjects(), null);
+      } else {
+        const first = await runtime.listProjects();
+        assert.deepEqual(first?.data, [{
+          id: "first", name: "First", roots: [{ path: "D:\\First" }],
+        }]);
+        assert.equal(first?.nextCursor, "next-projects");
+        assert.deepEqual(await runtime.listProjects(first.nextCursor), {
+          data: [{ id: "second", name: "Second", roots: [{ path: "D:\\Second" }] }],
+          nextCursor: null,
+        });
+      }
+    } finally {
+      runtime.close();
+    }
   }
 });
 

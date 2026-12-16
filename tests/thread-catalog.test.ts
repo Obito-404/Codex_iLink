@@ -153,6 +153,31 @@ test("a project's archived sessions are sorted and paged ten at a time", () => {
   });
 });
 
+test("project sessions prefer current membership, use every project root, and deduplicate IDs", () => {
+  const result = paginateThreads([
+    { data: [
+      { id: "moved", cwd: "D:\\Project", projectId: "target", updatedAt: 8, name: "Old" },
+      { id: "assigned", cwd: "D:\\Worktrees\\Feature", projectId: "target", updatedAt: 10 },
+      { id: "secondary-root", cwd: "d:/notes", projectId: null, updatedAt: 9 },
+      { id: "legacy", cwd: "D:\\Project", updatedAt: 4, name: "Old title" },
+    ] },
+    { data: [
+      { id: "moved", cwd: "D:\\Project", projectId: "other", updatedAt: 12 },
+      { id: "legacy", cwd: "D:\\Project", updatedAt: 11, name: "New title" },
+    ] },
+  ], {
+    archived: false,
+    inboxCwd: "C:\\iLink\\Inbox",
+    page: 1,
+    projectCwd: "D:\\Project",
+    projectId: "target",
+    projectRoots: ["D:\\Project", "D:\\Notes"],
+  });
+  assert.deepEqual(result.items.map(({ id, title }) => [id, title]), [
+    ["legacy", "New title"], ["assigned", null], ["secondary-root", null],
+  ]);
+});
+
 test("the no-project page accepts missing 0.144 fields and treats Inbox as unlisted", () => {
   const page = paginateThreads(
     [

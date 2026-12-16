@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 
-import { CodexOutcomeUnknownError } from "./protocol.ts";
+import { AppServerRpcError, CodexOutcomeUnknownError } from "./protocol.ts";
 import type {
   AppServerCommand,
   AppServerEventListener,
@@ -212,8 +212,9 @@ export class AppServerConnection {
     if (message.error && typeof message.error === "object") {
       const error = message.error as JsonObject;
       pending.reject(
-        new Error(
-          `${String(error.message ?? "app-server request failed")} (code=${String(error.code ?? "unknown")})`,
+        new AppServerRpcError(
+          typeof error.code === "number" ? error.code : undefined,
+          String(error.message ?? "app-server request failed"),
         ),
       );
       return;

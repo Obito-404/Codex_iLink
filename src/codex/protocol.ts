@@ -2,6 +2,16 @@ export type JsonObject = Record<string, unknown>;
 
 export type CodexOutcomeUnknownReason = "eof" | "timeout";
 
+export class AppServerRpcError extends Error {
+  readonly code: number | undefined;
+
+  constructor(code: number | undefined, message: string) {
+    super(`${message} (code=${code ?? "unknown"})`);
+    this.name = "AppServerRpcError";
+    this.code = code;
+  }
+}
+
 export class CodexOutcomeUnknownError extends Error {
   readonly kind = "outcome-unknown";
   readonly method: string;
@@ -26,6 +36,11 @@ export type AppServerEvent = {
 export type AppServerEventListener = (event: AppServerEvent) => void;
 
 export type ThreadListResult = JsonObject & {
+  data: unknown[];
+  nextCursor: string | null;
+};
+
+export type ProjectListResult = {
   data: unknown[];
   nextCursor: string | null;
 };

@@ -157,6 +157,35 @@ test("p fails closed when the Desktop project catalog is unavailable", async () 
   });
 });
 
+test("p fetches new projects and s fetches current sessions from the selected project", async () => {
+  const projects = [{ cwd: "D:\\Notes", id: "notes", name: "Notes" }];
+  await withNavigationBridge(async ({ bridge, codex, sent, state }) => {
+    await ingest(bridge, 91, "p");
+    assert.match(sent[0]!.text, /1\. Notes/u);
+    projects.unshift({ cwd: "D:\\JobTrail", id: "job", name: "JobTrail" });
+    await ingest(bridge, 92, "p1");
+    assert.equal(state.getBridgeSettings().selectedProjectPath, "D:\\Notes");
+
+    await ingest(bridge, 93, "p");
+    assert.match(sent[2]!.text, /1\. JobTrail\n2\. Notes/u);
+    await ingest(bridge, 94, "p1");
+    await ingest(bridge, 95, "s");
+    assert.match(sent[4]!.text, /JobTrail\n暂无会话/u);
+
+    codex.activeThreads = [
+      { id: "new-in-project", name: "New in JobTrail", cwd: "D:\\Worktree", projectId: "job", updatedAt: 2 },
+      { id: "moved-out", name: "Moved out", cwd: "D:\\JobTrail", projectId: "notes", updatedAt: 3 },
+    ];
+    await ingest(bridge, 96, "s");
+    assert.match(sent[5]!.text, /1\. New in JobTrail/u);
+    assert.doesNotMatch(sent[5]!.text, /Moved out/u);
+
+    projects.shift();
+    await ingest(bridge, 97, "p1");
+    assert.match(sent[6]!.text, /项目编号无效/u);
+  }, { projects });
+});
+
 test("s<n> enters the current first-page session without a prior list", async () => {
   await withNavigationBridge(async ({ bridge, codex, sent, state }) => {
     state.setSelectedProjectPath("D:\\Selected");

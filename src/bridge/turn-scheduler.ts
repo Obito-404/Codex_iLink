@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 
-import { CodexOutcomeUnknownError, isThreadWriterConflict } from "../codex/protocol.ts";
+import { AppServerRpcError, CodexOutcomeUnknownError, isThreadWriterConflict } from "../codex/protocol.ts";
 import type { SqliteTurnLeaseStore, TurnLease } from "../coordination/turn-lease.ts";
 import type { ILinkSession } from "../ilink/protocol.ts";
 import type { CodexTurnStarter } from "./bridge.ts";
+import { canQueueOnDesktop, desktopQueueClientId } from "./desktop-queue.ts";
 import { inboundReplyClientId } from "./inbox.ts";
 import type { DispatchIntent, OutboxItem, SqliteState } from "./sqlite-state.ts";
 import {
@@ -199,22 +200,22 @@ export class TurnScheduler {
     // as an orphan, even before the pending dispatch has been committed.
     this.#inFlight.add(operationId);
     try {
+      let useDesktopQueue = false;
       try {
         await ensureThread(input.threadId);
       } catch (error) {
         if (!isClosing()) {
-          if (
-            isThreadWriterConflict(error) &&
-            (input.kind === "inbound" ||
-              now() < (input.writerWaitUntilMs ?? input.createdAtMs + WRITER_WAIT_MS))
-          ) {
+          const conflict = isThreadWriterConflict(error, input.threadId);
+          useDesktopQueue = conflict &&
+            await canQueueOnDesktop(this.#options.codex, input.threadId, operationId);
+          if (!useDesktopQueue && conflict && (input.kind === "inbound" ||
+              now() < (input.writerWaitUntilMs ?? input.createdAtMs + WRITER_WAIT_MS))) {
             return leases.release(lease) ? "waiting-for-writer" : "stale";
           }
-          return await this.#rejectResume(
+          if (!useDesktopQueue) return await this.#rejectResume(
             input,
             lease,
-            isThreadWriterConflict(error) ? "writer-conflict" :
-              isMissingThreadError(error) ? "missing-thread" : "resume-failed",
+            conflict ? "writer-conflict" : isMissingThreadError(error) ? "missing-thread" : "resume-failed",
           );
         }
       }
@@ -232,6 +233,7 @@ export class TurnScheduler {
         contextToken: input.contextToken,
         createdAtMs: now(),
         dedupeKey: input.dedupeKey,
+        desktopQueue: useDesktopQueue,
         lease,
         maxActiveDispatches: MAX_ACTIVE_BRIDGE_TURNS,
         operationId,
@@ -259,6 +261,7 @@ export class TurnScheduler {
         await this.#options.send(input.contextToken, `Queued #${admission.queued.id}`);
         return "queued";
       }
+      if (useDesktopQueue) return await this.#submitToDesktop(admission.dispatch);
       return await this.#submit(admission.dispatch, lease);
     } finally {
       this.#inFlight.delete(operationId);
@@ -331,6 +334,70 @@ export class TurnScheduler {
     if (!item) return false;
     await this.#finishRejection(input.dedupeKey, item);
     return true;
+  }
+
+  async #submitToDesktop(dispatch: DispatchIntent): Promise<Outcome> {
+    const { codex, state, send } = this.#options;
+    const { threadId, operationId, contextToken } = dispatch;
+    if (!codex.queueTurn || dispatch.body === null) throw new Error("E_DESKTOP_QUEUE_INPUT");
+    const input = parseDurableTurnInput(dispatch.body);
+    const clientUserMessageId = desktopQueueClientId(operationId);
+    let notice = "已排进电脑上的原聊天，答完会发回微信。";
+    try {
+      await codex.queueTurn({
+        ...(input.attachments.length ? { attachments: input.attachments } : {}),
+        clientUserMessageId,
+        text: input.text,
+        threadId,
+      });
+    } catch (error) {
+      if (error instanceof AppServerRpcError &&
+          (error.code === -32600 || error.code === -32601 || error.code === -32602)) {
+        await this.#rejectDesktopQueue(dispatch, "❌ Codex 未接受这条消息，请检查版本或附件后重试。");
+        return "rejected";
+      }
+      // The request may have reached Codex. Observe by client ID, never replay.
+      notice = "还没确认电脑是否收到这条消息，正在核对，请先别重发。";
+    }
+    if (state.getDispatchIntent(operationId)?.status === "pending") {
+      await send(contextToken, notice, clientUserMessageId + ":notice");
+    }
+    return "queued";
+  }
+
+  async expireDesktopQueue(dispatch: DispatchIntent): Promise<boolean> {
+    const { codex, now, state } = this.#options;
+    const { threadId, operationId } = dispatch;
+    if (now() - dispatch.createdAtMs < WRITER_WAIT_MS ||
+        !codex.findQueuedTurn || !codex.deleteQueuedTurn) return false;
+    const id = await codex.findQueuedTurn(threadId, desktopQueueClientId(operationId));
+    if (id !== null) {
+      // Never report a cancellation when Desktop won the dequeue race.
+      if (!await codex.deleteQueuedTurn(threadId, id)) return false;
+    } else if (now() - dispatch.createdAtMs < 2 * WRITER_WAIT_MS) {
+      // Allow time for the owning process to persist a just-dequeued message.
+      return false;
+    }
+    if (state.getDispatchIntent(operationId)?.status !== "pending") return false;
+    await this.#rejectDesktopQueue(dispatch, id === null
+      ? "⚠️ 未能在原聊天里确认这条消息的执行结果。为避免重复，已停止自动提交，请先核对聊天记录。"
+      : "❌ 电脑一直没接到这条消息，已从原聊天的队列撤回，未执行。可以重发。");
+    return true;
+  }
+
+  async #rejectDesktopQueue(dispatch: DispatchIntent, body: string): Promise<void> {
+    const { state, now, session } = this.#options;
+    const item = state.rejectPendingDispatchWithOutbox({
+      operationId: dispatch.operationId,
+      outbox: {
+        body,
+        clientId: desktopQueueClientId(dispatch.operationId) + ":rejected",
+        contextToken: dispatch.contextToken,
+        createdAtMs: now(),
+        targetUserId: session.controllerUserId,
+      },
+    });
+    await this.#finishRejection(dispatch.dedupeKey, item);
   }
 
   async #submit(dispatch: DispatchIntent, lease: TurnLease): Promise<Outcome> {

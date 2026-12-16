@@ -103,6 +103,13 @@ export type DispatchIntent = {
   updatedAtMs: number;
 };
 
+// Pending with a body means a local turn/start may be in flight. A pending
+// row without a body has been handed to the native queue and is read-only
+// until its clientUserMessageId is observed in the original thread.
+export function isDesktopQueueDispatch(dispatch: DispatchIntent): boolean {
+  return dispatch.status === "pending" && dispatch.body === null && dispatch.completedAtMs === null;
+}
+
 export type InboundDispatchAdmission =
   | { dispatch: DispatchIntent; kind: "created" }
   | { kind: "queued"; queued: QueuedTurn }
@@ -1236,6 +1243,7 @@ export class SqliteState {
     contextToken?: string;
     createdAtMs: number;
     dedupeKey: string;
+    desktopQueue?: boolean;
     lease: ReleaseTurnLeaseInput;
     maxActiveDispatches?: number;
     operationId: string;
@@ -1299,6 +1307,7 @@ export class SqliteState {
       if (Number(deleted.changes) !== 1) {
         throw new Error("queued turn promotion lost ownership");
       }
+      if (input.desktopQueue) this.#prepareDesktopQueueSubmission(input.lease);
       return { dispatch, kind: "promoted" };
     });
   }
@@ -1346,6 +1355,7 @@ export class SqliteState {
       body: string;
       contextToken?: string;
       controllerUserId: string;
+      desktopQueue?: boolean;
       lease: ReleaseTurnLeaseInput;
       maxActiveDispatches: number;
       messageId: string;
@@ -1415,8 +1425,21 @@ export class SqliteState {
       ) {
         throw new Error("inbound dispatch admission lost ownership");
       }
+      if (input.desktopQueue) this.#prepareDesktopQueueSubmission(input.lease);
       return { dispatch, kind: "created" };
     });
+  }
+
+  // Inside admission: only the caller retains a copy of the input. The
+  // desktop hook can claim the turn even before thread/queue/add returns.
+  #prepareDesktopQueueSubmission(lease: ReleaseTurnLeaseInput): void {
+    if (!this.#releaseExactTurnLease(lease)) throw new Error("desktop queue lost lease ownership");
+    const result = this.#database.prepare(
+      `UPDATE dispatch_intents SET body = NULL
+       WHERE operation_id = ? AND thread_id = ? AND status = 'pending'
+         AND body IS NOT NULL AND turn_id IS NULL AND completed_at_ms IS NULL`,
+    ).run(lease.operationId, lease.threadId);
+    if (result.changes !== 1) throw new Error("desktop queue lost dispatch ownership");
   }
 
   rejectPendingDispatchWithOutbox(input: {
@@ -1579,7 +1602,7 @@ export class SqliteState {
       .prepare(
         `UPDATE dispatch_intents
          SET status = 'unknown', body = NULL, updated_at_ms = ?
-         WHERE status = 'pending'`,
+         WHERE status = 'pending' AND body IS NOT NULL`,
       )
       .run(updatedAtMs);
     return Number(result.changes);
@@ -1707,6 +1730,7 @@ export class SqliteState {
 
   completeDispatchWithOutbox(input: {
     completedAtMs: number;
+    desktopQueueThreadId?: string;
     operationId: string;
     outbox: readonly PendingOutboxInput[];
     turnId: string;
@@ -1715,6 +1739,16 @@ export class SqliteState {
       throw new Error("final reply requires one to three outbox items");
     }
     return this.#transaction(() => {
+      if (input.desktopQueueThreadId !== undefined) {
+        // A queue ACK isn't a turn ID. Bind only the exact persisted turn,
+        // atomically with completion and the reply, never as a local writer.
+        const result = this.#database.prepare(
+          `UPDATE dispatch_intents SET status = 'accepted', turn_id = ?
+           WHERE operation_id = ? AND thread_id = ? AND status = 'pending'
+             AND body IS NULL AND turn_id IS NULL AND completed_at_ms IS NULL`,
+        ).run(input.turnId, input.operationId, input.desktopQueueThreadId);
+        if (result.changes !== 1) throw new Error("desktop queue completion lost ownership");
+      }
       const current = this.#requireDispatchIntent(input.operationId);
       if (current.status !== "accepted" || current.turnId !== input.turnId) {
         throw new Error("only the accepted turn can complete a dispatch");

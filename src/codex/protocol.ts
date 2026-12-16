@@ -12,10 +12,11 @@ export class AppServerRpcError extends Error {
   }
 }
 
-export function isThreadWriterConflict(error: unknown): boolean {
-  return error instanceof AppServerRpcError &&
-    (error.code === -32600 || error.code === -32603) &&
-    /\bthread [a-z0-9-]+ already has an active writer\b/iu.test(error.message);
+export function isThreadWriterConflict(error: unknown, threadId?: string): boolean {
+  if (!(error instanceof AppServerRpcError) ||
+      (error.code !== -32600 && error.code !== -32603)) return false;
+  const match = /\bthread ([a-z0-9-]+) already has an active writer\b/iu.exec(error.message);
+  return match !== null && (threadId === undefined || match[1] === threadId);
 }
 
 export class CodexOutcomeUnknownError extends Error {

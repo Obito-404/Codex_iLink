@@ -14,6 +14,7 @@ import {
 } from "../bridge/sqlite-state.ts";
 import { OutboxWorker } from "../bridge/outbox-worker.ts";
 import { SqliteTurnLeaseStore } from "../coordination/turn-lease.ts";
+import { desktopQueueOperationId } from "../bridge/desktop-queue.ts";
 import {
   DesktopNotifier,
   desktopNotificationRoute,
@@ -472,10 +473,14 @@ export class BridgeDaemon {
     }
     if (event.eventName !== "Stop" || !event.turnId) return;
     if (signal.aborted) return;
-    if (this.#options.state.getDispatchIntentByTurnId(event.turnId)) return;
     const existingLease = this.#options.leases.getLease(event.sessionId);
     const existingObservation =
       this.#options.state.getDesktopTurnObservation(event.sessionId);
+    // A native queued turn can finish in the poller before its Stop arrives.
+    // Still release the exact Desktop lease in that order of events.
+    if (this.#options.state.getDispatchIntentByTurnId(event.turnId) &&
+        !(existingLease?.owner === "desktop" && existingLease.turnId === event.turnId) &&
+        existingObservation?.turnId !== event.turnId) return;
     let evidence: TerminalNotificationEvidence =
       (existingLease?.owner === "desktop" &&
         existingLease.turnId === event.turnId &&
@@ -687,11 +692,19 @@ export class BridgeDaemon {
         // Desktop automation is committing its completed terminal state.
         const confirmedStatus =
           status === "interrupted" &&
-          interruptedObservationCount < INTERRUPTED_CONFIRMATION_READS
+          (interruptedObservationCount < INTERRUPTED_CONFIRMATION_READS ||
+            (turn && desktopQueueOperationId(turn) && typeof turn.completedAt !== "number"))
             ? null
             : status;
         if (confirmedStatus && (await this.#finishDesktopTurn(threadId, turnId))) {
           if (signal?.aborted) return;
+          if (turn && read.thread.id === threadId &&
+              await this.#bridge?.finishDesktopQueueTurn(threadId, turn)) {
+            // This turn is a direct WeChat reply, even when the user is
+            // present. Never send an additional proactive Desktop notice.
+            this.#options.state.deleteTerminalNotificationJob(threadId, turnId);
+            return;
+          }
           const controller = this.#options.state.getController();
           const startedAtMs = terminalTurnStartedAtMs(turn?.startedAt);
           const heartbeat =

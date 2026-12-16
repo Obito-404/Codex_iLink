@@ -91,6 +91,7 @@ const activeApprovalPolicies = new Map();
 const activeApprovalsReviewers = new Map();
 const activeModels = new Map();
 const activeReasoningEfforts = new Map();
+const nativeQueue = new Map();
 const lines = readline.createInterface({ input: process.stdin });
 
 lines.on("line", (line) => {
@@ -419,6 +420,32 @@ lines.on("line", (line) => {
     return;
   }
 
+  if (message.method === "thread/queue/add") {
+    const { threadId, clientUserMessageId, input } = message.params;
+    if (!hasExactKeys(message.params, ["threadId", "clientUserMessageId", "input"]) ||
+        input[0]?.text !== "continue" || input[1]?.type !== "localImage") {
+      rejectUnexpectedParams(message);
+      return;
+    }
+    const queuedSubmission = { id: "fixture-queued", clientUserMessageId, input };
+    nativeQueue.set(threadId, queuedSubmission);
+    respond(message.id, { queuedSubmission });
+    return;
+  }
+  if (message.method === "thread/queue/list") {
+    const { threadId, cursor } = message.params;
+    const entry = nativeQueue.get(threadId);
+    respond(message.id, cursor === "next"
+      ? { data: entry ? [entry] : [], nextCursor: null }
+      : { data: [{ id: "not-ours", clientUserMessageId: "unrelated" }], nextCursor: "next" });
+    return;
+  }
+  if (message.method === "thread/queue/delete") {
+    const { threadId, queuedSubmissionId } = message.params;
+    const deleted = nativeQueue.get(threadId)?.id === queuedSubmissionId && nativeQueue.delete(threadId);
+    respond(message.id, { deleted });
+    return;
+  }
   if (message.method === "turn/start") {
     if (
       !hasExactKeys(message.params, [

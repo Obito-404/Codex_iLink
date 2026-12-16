@@ -1035,6 +1035,42 @@ test("a thread is subscribed again before use after releasing its App Server sub
   }
 });
 
+test("native queue preserves media, looks through pages and cancels only the exact pending item", async (t) => {
+  const runtime = await CodexRuntime.create({
+    bridgeInstanceId: "bridge-queue",
+    command: [process.execPath, fakeRuntime],
+  });
+  t.after(() => runtime.close());
+  const threadId = "thread-desktop";
+  const clientUserMessageId = "client-1";
+  await runtime.queueTurn({
+    threadId, clientUserMessageId, text: "continue",
+    attachments: [{ name: "photo.png", kind: "image", path: "D:\\images\\photo.png" }],
+  });
+  assert.equal(await runtime.findQueuedTurn("wrong-thread", clientUserMessageId), null);
+  assert.equal(await runtime.findQueuedTurn(threadId, "someone-else"), null);
+  assert.equal(await runtime.findQueuedTurn(threadId, clientUserMessageId), "fixture-queued");
+  assert.equal(await runtime.deleteQueuedTurn(threadId, "wrong-id"), false);
+  assert.equal(await runtime.deleteQueuedTurn(threadId, "fixture-queued"), true);
+  assert.equal(await runtime.findQueuedTurn(threadId, clientUserMessageId), null);
+});
+
+test("native queue writes are never replayed on EOF", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "ilink-queue-eof-"));
+  t.after(() => rmSync(directory, { force: true, recursive: true }));
+  const count = join(directory, "queue-writes");
+  const runtime = await CodexRuntime.create({
+    bridgeInstanceId: "bridge-queue-eof",
+    command: [process.execPath, fakeRuntime, "--count-method", "thread/queue/add", count,
+      "--eof-method-always", "thread/queue/add"],
+  });
+  t.after(() => runtime.close());
+  await assert.rejects(runtime.queueTurn({
+    threadId: "thread-desktop", clientUserMessageId: "client-2", text: "continue",
+  }), CodexOutcomeUnknownError);
+  assert.equal(readFileSync(count, "utf8"), "1");
+});
+
 test("turn submission carries the durable client id without configuration overrides", async () => {
   const runtime = await CodexRuntime.create({
     bridgeInstanceId: "bridge-instance-turn",

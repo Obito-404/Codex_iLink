@@ -16,12 +16,14 @@ import { BridgeInbox, inboundReplyClientId, type InboundMediaPort } from "./inbo
 import {
   inboundFailureText,
   serializeDurableTurnInput,
-  type DurableTurnAttachment,
   type DurableTurnInput,
 } from "./turn-input.ts";
+import type { TurnSubmission } from "../codex/codex-runtime.ts";
+import { canQueueOnDesktop, desktopQueueOperationId, type DesktopQueuePort } from "./desktop-queue.ts";
 import {
   SqliteState,
   OutboundAttachmentIntentError,
+  isDesktopQueueDispatch,
   type DispatchIntent,
   type OutboundAttachmentIntent,
   type OutboxItem,
@@ -117,7 +119,7 @@ class ControlCommandRejected extends Error {
   }
 }
 
-export type CodexTurnStarter = {
+export type CodexTurnStarter = Partial<DesktopQueuePort> & {
   archiveThread?(threadId: string): Promise<Record<string, unknown>>;
   classifyControlIntent?(input: {
     cwd: string;
@@ -164,12 +166,7 @@ export type CodexTurnStarter = {
   ): Promise<Record<string, unknown>>;
   unarchiveThread?(threadId: string): Promise<Record<string, unknown>>;
   unsubscribeThread?(threadId: string): Promise<void>;
-  startTurn(input: {
-    attachments?: readonly DurableTurnAttachment[];
-    clientUserMessageId: string;
-    text: string;
-    threadId: string;
-  }): Promise<{ turn: { id: string } }>;
+  startTurn(input: TurnSubmission): Promise<{ turn: { id: string } }>;
 };
 
 export type CodexEvent = {
@@ -1618,7 +1615,18 @@ export class BridgeEngine {
     if (target.archived) {
       await this.#codex.unarchiveThread?.(target.threadId);
     }
-    const resumed = await this.#resumeThreadForControl(target.threadId);
+    let resumed: Record<string, unknown> | undefined;
+    let desktopRead: { thread: Record<string, unknown> } | undefined;
+    try {
+      resumed = await this.#resumeThreadForControl(target.threadId);
+    } catch (error) {
+      if (!isThreadWriterConflict(error, target.threadId) ||
+          !await canQueueOnDesktop(this.#codex, target.threadId, this.#newId())) throw error;
+      // Navigation needs a verified target, not a second writer. Don't
+      // change the old binding if the requested history can't be read.
+      desktopRead = await this.#codex.readThread({ includeTurns: true, threadId: target.threadId });
+      if (desktopRead.thread.id !== target.threadId) throw error;
+    }
     this.#state.setBindingForNavigation({
       expiresAtMs: nowMs + this.#bindingIdleTimeoutMs(),
       projectPath: target.projectPath,
@@ -1627,7 +1635,7 @@ export class BridgeEngine {
     });
     let preview: ThreadPreview | null = null;
     try {
-      const read = await this.#codex.readThread({
+      const read = desktopRead ?? await this.#codex.readThread({
         includeTurns: true,
         threadId: target.threadId,
       });
@@ -1639,6 +1647,7 @@ export class BridgeEngine {
     return [
       ...(target.archived ? ["Unarchived"] : []),
       this.#formatThreadPreview(preview, target.threadId),
+      ...(desktopRead ? ["电脑正开着这条聊天，可以直接发消息接着聊。"] : []),
       `${String(this.#bindingIdleTimeoutMinutes())} 分钟无活动后自动退出。`,
     ].join("\n");
   }
@@ -1846,7 +1855,12 @@ export class BridgeEngine {
     if (!turnId) {
       const unresolved = this.#state
         .listUnresolvedDispatchIntents()
-        .some((candidate) => candidate.threadId === threadId);
+        .find((candidate) => candidate.threadId === threadId);
+      if (unresolved && isDesktopQueueDispatch(unresolved)) {
+        throw new ControlCommandRejected(
+          "这条消息已交给电脑上的 Codex，微信暂时无法中断电脑里的任务。",
+        );
+      }
       if (unresolved || compactOperation) {
         throw new ControlCommandRejected(
           "当前任务尚未取得可中断的 Turn ID，请稍后再试。",
@@ -2212,8 +2226,8 @@ export class BridgeEngine {
         permissionMetadata = await this.#resumeThreadForControl(
           permissionThreadId,
         );
-      } catch {
-        codexHealthy = false;
+      } catch (error) {
+        if (!isThreadWriterConflict(error, permissionThreadId)) codexHealthy = false;
       }
     }
     const knownActive = new Map(
@@ -2223,6 +2237,10 @@ export class BridgeEngine {
       ]),
     );
     const guardedThreadIds = new Set(this.#state.listGuardedThreadIds(nowMs));
+    for (const dispatch of this.#state.listUnresolvedDispatchIntents()) {
+      if (!isDesktopQueueDispatch(dispatch) || knownActive.has(dispatch.threadId)) continue;
+      knownActive.set(dispatch.threadId, { id: dispatch.threadId, title: "微信消息已交给电脑处理" });
+    }
     for (const lease of this.#leases?.listLeases() ?? []) {
       if (lease.owner === "desktop" && !guardedThreadIds.has(lease.threadId)) {
         continue;
@@ -2439,6 +2457,50 @@ export class BridgeEngine {
     });
   }
 
+  /** Called by both the exact Desktop Stop and periodic read-only recovery. */
+  async finishDesktopQueueTurn(
+    threadId: string,
+    turn: Record<string, unknown>,
+  ): Promise<boolean> {
+    const operationId = desktopQueueOperationId(turn);
+    const turnId = stringField(turn, "id");
+    if (!operationId || !turnId) return false;
+    const dispatch = this.#state.getDispatchIntent(operationId);
+    if (!dispatch || dispatch.threadId !== threadId) return false;
+    if (!isDesktopQueueDispatch(dispatch)) {
+      return dispatch.turnId === turnId && dispatch.completedAtMs !== null;
+    }
+    // Another process sees a running turn as interrupted with no completion
+    // timestamp. A read alone is insufficient evidence of interruption.
+    if (!isTerminalTurnStatus(turn.status) ||
+        (turn.status === "interrupted" && typeof turn.completedAt !== "number")) {
+      return false;
+    }
+    const text = formatCodexTurnFailure(stringField(turn, "status"), objectField(turn, "error"), undefined)
+      ?? finalAgentText({ turns: [turn] }, turnId) ?? CODEX_EMPTY_REPLY_TEXT;
+    const { outbox } = this.#state.completeDispatchWithOutbox({
+      completedAtMs: this.#now(),
+      desktopQueueThreadId: threadId,
+      operationId,
+      outbox: this.#finalReplyInput(dispatch.contextToken, text, turnId, []),
+      turnId,
+    });
+    await this.#inbox.cleanupMedia(dispatch.dedupeKey);
+    await this.#sendFinalOutbox(outbox);
+    return true;
+  }
+
+  async #reconcileDesktopQueue(dispatch: DispatchIntent): Promise<boolean> {
+    if (!this.#codex?.readThread) return false;
+    const { threadId, operationId } = dispatch;
+    const { thread } = await this.#codex.readThread({ includeTurns: true, threadId });
+    if (thread.id !== threadId || !Array.isArray(thread.turns)) return false;
+    const turn = thread.turns.map(asObject)
+      .find((item) => item && desktopQueueOperationId(item) === operationId);
+    if (turn) return this.finishDesktopQueueTurn(threadId, turn);
+    return await this.#scheduler?.expireDesktopQueue(dispatch) ?? false;
+  }
+
   async #reconcileDispatchLeases(): Promise<void> {
     if (!this.#codex?.readThread || !this.#leases) return;
     let releasedWork = false;
@@ -2449,7 +2511,7 @@ export class BridgeEngine {
         if (!lease.turnId) continue;
         let thread: Record<string, unknown>;
         try {
-          thread = await this.#readThreadForReconciliation(lease.threadId);
+          thread = (await this.#codex.readThread({ includeTurns: true, threadId: lease.threadId })).thread;
         } catch {
           continue;
         }
@@ -2564,6 +2626,16 @@ export class BridgeEngine {
     }
 
     for (const dispatch of this.#state.listUnresolvedDispatchIntents()) {
+      if (isDesktopQueueDispatch(dispatch)) {
+        if (!this.#scheduler?.isSubmitting(dispatch.operationId)) {
+          try {
+            if (await this.#reconcileDesktopQueue(dispatch)) releasedWork = true;
+          } catch {
+            // Keep the observation and outbox durable across temporary read failures.
+          }
+        }
+        continue;
+      }
       const threadLease = this.#leases.getLease(dispatch.threadId);
       if (
         leasedOperations.has(dispatch.operationId) ||
@@ -2618,7 +2690,7 @@ export class BridgeEngine {
     for (const observation of this.#state.listStoppedDesktopTurnObservations()) {
       let thread: Record<string, unknown>;
       try {
-        thread = await this.#readThreadForReconciliation(observation.threadId);
+        thread = (await this.#codex.readThread({ includeTurns: true, threadId: observation.threadId })).thread;
       } catch {
         continue;
       }
@@ -2991,7 +3063,7 @@ function controlFailureReply(
   fallback: string,
 ): ControlReplyResult {
   const writerBusy =
-    "目标会话正被另一个 Codex 进程占用。若是 Desktop，请等任务结束后从系统托盘完全退出，再试一次。";
+    "电脑上的 Codex 正在使用这条聊天，暂时无法执行这个命令。";
   return {
     ok: false,
     reply: error instanceof ControlCommandRejected

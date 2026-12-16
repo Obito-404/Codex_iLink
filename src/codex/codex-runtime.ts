@@ -22,6 +22,13 @@ import type {
 
 export { CodexOutcomeUnknownError };
 
+export type TurnSubmission = {
+  attachments?: readonly DurableTurnAttachment[];
+  clientUserMessageId: string;
+  text: string;
+  threadId: string;
+};
+
 export type CodexRuntimeOptions = AppServerConnectionOptions & {
   controlRouterTombstoneTtlMs?: number;
   controlRouterTimeoutMs?: number;
@@ -397,45 +404,46 @@ export class CodexRuntime {
     }
   }
 
-  async startTurn(input: {
-    attachments?: readonly DurableTurnAttachment[];
-    clientUserMessageId: string;
-    text: string;
-    threadId: string;
-  }): Promise<TurnStartResult> {
-    const turnInput: Array<Record<string, unknown>> = [];
-    if (input.text.length > 0) {
-      turnInput.push({
-        text: input.text,
-        text_elements: [],
-        type: "text",
+  async startTurn(input: TurnSubmission): Promise<TurnStartResult> {
+    return (await this.#requestOnceWithUnknownOutcome("turn/start", turnParams(input))) as TurnStartResult;
+  }
+
+  async queueTurn(input: TurnSubmission): Promise<void> {
+    // A lost ACK must never lead to a second submission on this or a new connection.
+    const result = await this.#requestOnceWithUnknownOutcome("thread/queue/add", turnParams(input));
+    const queued = result.queuedSubmission as JsonObject | undefined;
+    if (!stringValue(queued?.id) || queued?.clientUserMessageId !== input.clientUserMessageId) {
+      throw new Error("E_CODEX_QUEUE_ACK");
+    }
+  }
+
+  async findQueuedTurn(threadId: string, clientUserMessageId: string): Promise<string | null> {
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await this.#requestSafely("thread/queue/list", {
+        threadId, ...(cursor ? { cursor } : {}),
       });
-    }
-    const attachmentContext = localAttachmentContext(input.attachments ?? []);
-    if (attachmentContext) {
-      turnInput.push({
-        text: attachmentContext,
-        text_elements: [],
-        type: "text",
-      });
-    }
-    for (const attachment of input.attachments ?? []) {
-      turnInput.push(
-        attachment.kind === "image"
-          ? { path: attachment.path, type: "localImage" }
-          : {
-              name: attachment.name,
-              path: attachment.path,
-              type: "mention",
-            },
-      );
-    }
-    if (turnInput.length === 0) throw new Error("E_CODEX_TURN_INPUT_EMPTY");
-    return (await this.#requestOnceWithUnknownOutcome("turn/start", {
-      clientUserMessageId: input.clientUserMessageId,
-      input: turnInput,
-      threadId: input.threadId,
-    })) as TurnStartResult;
+      if (!Array.isArray(page.data)) throw new Error("E_CODEX_QUEUE_PAGE");
+      for (const queued of page.data) {
+        if (queued?.clientUserMessageId !== clientUserMessageId) continue;
+        const id = stringValue(queued.id);
+        if (!id) throw new Error("E_CODEX_QUEUE_ITEM");
+        return id;
+      }
+      if (page.nextCursor === null) return null;
+      cursor = stringValue(page.nextCursor);
+      if (!cursor || seen.has(cursor)) throw new Error("E_CODEX_QUEUE_CURSOR");
+      seen.add(cursor);
+    } while (cursor);
+    return null;
+  }
+
+  async deleteQueuedTurn(threadId: string, queuedSubmissionId: string): Promise<boolean> {
+    const result = await this.#requestOnceWithUnknownOutcome("thread/queue/delete", {
+      threadId, queuedSubmissionId,
+    });
+    return result.deleted === true;
   }
 
   async interruptTurn(input: {
@@ -769,6 +777,42 @@ export class CodexRuntime {
       this.#reconnectRequired !== owner.connection
     );
   }
+}
+
+function turnParams(input: TurnSubmission): JsonObject {
+  const turnInput: Array<Record<string, unknown>> = [];
+  if (input.text.length > 0) {
+    turnInput.push({
+      text: input.text,
+      text_elements: [],
+      type: "text",
+    });
+  }
+  const attachmentContext = localAttachmentContext(input.attachments ?? []);
+  if (attachmentContext) {
+    turnInput.push({
+      text: attachmentContext,
+      text_elements: [],
+      type: "text",
+    });
+  }
+  for (const attachment of input.attachments ?? []) {
+    turnInput.push(
+      attachment.kind === "image"
+        ? { path: attachment.path, type: "localImage" }
+        : {
+            name: attachment.name,
+            path: attachment.path,
+            type: "mention",
+          },
+    );
+  }
+  if (turnInput.length === 0) throw new Error("E_CODEX_TURN_INPUT_EMPTY");
+  return {
+    clientUserMessageId: input.clientUserMessageId,
+    input: turnInput,
+    threadId: input.threadId,
+  };
 }
 
 function localAttachmentContext(

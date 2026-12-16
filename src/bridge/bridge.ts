@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { win32 } from "node:path";
 
 import {
@@ -17,6 +17,7 @@ import {
   type ParsedControllerMessage,
 } from "./inbound-message.ts";
 import {
+  inboundFailureText,
   parseDurableInboundFailure,
   parseDurableTurnInput,
   serializeDurableInboundFailure,
@@ -29,7 +30,6 @@ import {
   SqliteState,
   OutboundAttachmentIntentError,
   type DispatchIntent,
-  type InboundDispatchAdmission,
   type InboundMessageInput,
   type OutboundAttachmentIntent,
   type OutboxItem,
@@ -51,10 +51,14 @@ import {
   dispatchOutboxItem,
   type OutboxILinkSender,
 } from "./outbox-delivery.ts";
+import {
+  CODEX_OUTCOME_UNKNOWN_TEXT,
+  inboundReplyClientId,
+  TurnScheduler,
+} from "./turn-scheduler.ts";
 import { routeInboundText } from "../domain/route-inbound.ts";
 import {
   SqliteTurnLeaseStore,
-  type TurnLease,
 } from "../coordination/turn-lease.ts";
 import {
   buildThreadPreview,
@@ -217,23 +221,12 @@ type ModelCatalogEntry = {
   }>;
 };
 
-const MAX_ACTIVE_BRIDGE_TURNS = 3;
 const MAX_REMEMBERED_CODEX_FAILURES = 256;
 const BATCH_APPROVAL_CONFIRMATION_MS = 2 * 60 * 1_000;
 const DEFAULT_SLOW_TURN_NOTICE_AFTER_MS = 2 * 60 * 1_000;
 const TYPING_KEEPALIVE_INTERVAL_MS = 5_000;
-const CODEX_OUTCOME_UNKNOWN_TEXT =
-  "E_CODEX_OUTCOME_UNKNOWN：提交结果未知，请在 Desktop 查看后决定是否重发。";
 const CODEX_EMPTY_REPLY_TEXT =
   "❌ Codex 未生成回复，可能发生网络或系统错误。请稍后重试；详情请在 Codex Desktop 查看。";
-const CODEX_SUBMISSION_REJECTED_TEXT =
-  "❌ Codex 提交失败：本次输入已被明确拒绝，未创建任务。请检查附件或输入后重试；详情请在 Codex Desktop 查看。";
-const HOOK_GUARD_UNKNOWN_TEXT =
-  "E_HOOK_GUARD：并发门禁未确认，结果状态未知，请在 Desktop 查看。";
-const MISSING_THREAD_TEXT =
-  "原会话尚未写入 Codex 历史，已失效；请使用 new 重新创建并发送。";
-const CODEX_THREAD_RESUME_FAILED_TEXT =
-  "❌ Codex 无法恢复目标任务，本条消息未执行。请在 Codex Desktop 确认任务可打开后重发。";
 const CODEX_SLOW_TURN_TEXT =
   "⏳ Codex 任务仍在执行，已长时间没有结束；可能正在等待工具、审批或网络。任务未被取消，可用 st 查看或用 stop 停止。";
 const LEGACY_ATTACHMENT_REJECTED_TEXT =
@@ -258,6 +251,7 @@ export class BridgeEngine {
   readonly #shutdown = new AbortController();
   readonly #slowTurnNoticeAfterMs: number;
   readonly #state: SqliteState;
+  readonly #scheduler: TurnScheduler | undefined;
   readonly #turnFailures = new Map<string, CodexTurnFailure>();
   readonly #userStoppedTurns = new Set<string>();
   readonly #clearOperations = new Map<string, string>();
@@ -316,6 +310,24 @@ export class BridgeEngine {
       throw new Error("E_SLOW_TURN_NOTICE_AFTER_INVALID");
     }
     this.#state = options.state;
+    if (options.codex && options.leases && options.bridgeInstanceId) {
+      this.#scheduler = new TurnScheduler({
+        beginTyping: (turnId, token) => this.#beginTyping(turnId, token),
+        bridgeInstanceId: options.bridgeInstanceId,
+        cleanupMedia: (key) => this.#cleanupMedia(key),
+        codex: options.codex,
+        ensureThread: (threadId) => this.#ensureThread(threadId),
+        isClosing: () => this.#closing,
+        leases: options.leases,
+        newId: options.newId,
+        now: options.now,
+        persistUnknownDiagnostic: (token, id, text) =>
+          this.#persistUnknownDiagnostic(token, id, text),
+        send: (token, text, id) => this.#send(token, text, id),
+        session: options.session,
+        state: options.state,
+      });
+    }
     const isLive = options.codex?.isServerRequestLive?.bind(options.codex);
     const respond = options.codex?.respondToServerRequest?.bind(options.codex);
     this.#approvals = respond
@@ -480,7 +492,7 @@ export class BridgeEngine {
           completionStatus ?? null,
         );
       } finally {
-        await this.#drainQueuedTurns();
+        await this.scheduleQueuedTurns();
       }
       return true;
     }
@@ -507,7 +519,7 @@ export class BridgeEngine {
       await this.#cleanupMedia(dispatch.dedupeKey);
       this.#turnFailures.delete(turnFailureKey(threadId, turnId));
       this.#userStoppedTurns.delete(stoppedTurnKey);
-      await this.#drainQueuedTurns();
+      await this.scheduleQueuedTurns();
       this.#finishTyping(turnId);
       return true;
     }
@@ -631,7 +643,7 @@ export class BridgeEngine {
       await this.#sendFinalOutbox(finalOutbox);
     } finally {
       try {
-        await this.#drainQueuedTurns();
+        await this.scheduleQueuedTurns();
       } finally {
         this.#finishTyping(turnId);
       }
@@ -852,7 +864,7 @@ export class BridgeEngine {
     this.#restoreTyping();
     await this.reconcilePendingWork();
     await this.drainInbox();
-    await this.#drainQueuedTurns();
+    await this.scheduleQueuedTurns();
   }
 
   /** Both startup and live delivery consume the same persisted FIFO. */
@@ -890,7 +902,7 @@ export class BridgeEngine {
         await this.#send(
           inbound.contextToken,
           inboundFailureText(failure ?? "invalid-media"),
-          this.#inboundReplyClientId(inbound.messageId),
+          inboundReplyClientId(this.#session.botId, inbound.messageId),
         );
         this.#clearInbound(inbound.messageId);
         await this.#cleanupMedia(dedupeKey);
@@ -907,7 +919,7 @@ export class BridgeEngine {
   }
 
   async scheduleQueuedTurns(): Promise<void> {
-    await this.#drainQueuedTurns();
+    await this.#scheduler?.drain();
   }
 
   async reconcilePendingWork(): Promise<void> {
@@ -1589,17 +1601,13 @@ export class BridgeEngine {
       return (await this.#send(
         contextToken,
         text,
-        this.#inboundReplyClientId(messageId),
+        inboundReplyClientId(this.#session.botId, messageId),
       ))
         ? 1
         : 0;
     } finally {
       this.#clearInbound(messageId);
     }
-  }
-
-  #inboundReplyClientId(messageId: string): string {
-    return `codex-ilink:inbound:${this.#session.botId}:${messageId}:reply`;
   }
 
   async #projectListReply(): Promise<string> {
@@ -2470,12 +2478,7 @@ export class BridgeEngine {
     messageId: string;
     turnInput: DurableTurnInput;
   }): Promise<number> {
-    if (
-      !this.#bridgeInstanceId ||
-      !this.#codex ||
-      !this.#leases ||
-      !this.#mainThreadId
-    ) {
+    if (!this.#scheduler || !this.#mainThreadId) {
       throw new Error("Bridge Codex dispatch is not configured");
     }
 
@@ -2525,191 +2528,15 @@ export class BridgeEngine {
       });
     };
 
-    const dedupeKey = `${this.#session.botId}/${this.#session.controllerUserId}/${input.messageId}`;
-    const notifyQueued = async (queued: { id: number }): Promise<number> => {
-      try {
-        await this.#send(input.contextToken, `Queued #${queued.id}`);
-        return 1;
-      } finally {
-        await this.#drainQueuedTurns();
-      }
-    };
-    const enqueueInbound = async (): Promise<number> => {
-      const queued = this.#state.enqueueInboundTurn({
-        accountId: this.#session.botId,
-        body: serializedInput,
-        contextToken: input.contextToken,
-        controllerUserId: this.#session.controllerUserId,
-        createdAtMs: nowMs,
-        dedupeKey,
-        messageId: input.messageId,
-        threadId: route.threadId,
-      });
-      if (!queued) return 0;
-      applyRouteBinding();
-      return notifyQueued(queued);
-    };
-    if (
-      this.#state.countActiveDispatches() >= MAX_ACTIVE_BRIDGE_TURNS ||
-      this.#state.hasActiveDispatchForThread(route.threadId) ||
-      this.#state.getDesktopTurnObservation(route.threadId) !== null ||
-      this.#state.peekQueuedTurn(route.threadId) !== null
-    ) {
-      return enqueueInbound();
-    }
-
-    const operationId = this.#newId();
-    const lease = this.#leases.tryAcquire({
-      createdAtMs: nowMs,
-      instanceId: this.#bridgeInstanceId,
-      operationId,
-      owner: "bridge",
+    return this.#scheduler.dispatch({
+      applyBinding: applyRouteBinding,
+      body: serializedInput,
+      contextToken: input.contextToken,
+      dedupeKey: this.#dedupeKey(input.messageId),
+      kind: "inbound",
+      messageId: input.messageId,
       threadId: route.threadId,
-      turnId: null,
     });
-    if (!lease.acquired) {
-      return enqueueInbound();
-    }
-
-    try {
-      await this.#ensureThread(route.threadId);
-    } catch (error) {
-      try {
-        if (isMissingThreadError(error)) {
-          const failedOutbox =
-            this.#state.rejectInboundMessageAndReleaseLeaseWithOutbox({
-              accountId: this.#session.botId,
-              controllerUserId: this.#session.controllerUserId,
-              lease: lease.lease,
-              messageId: input.messageId,
-              outbox: {
-                body: MISSING_THREAD_TEXT,
-                clientId: this.#inboundReplyClientId(input.messageId),
-                contextToken: input.contextToken,
-                createdAtMs: this.#now(),
-                targetUserId: this.#session.controllerUserId,
-              },
-            });
-          if (!failedOutbox) return 0;
-          if (currentBinding?.threadId === route.threadId) {
-            this.#state.clearNavigationRoutes();
-          }
-          await this.#cleanupMedia(dedupeKey);
-          await this.#sendPersistedOutbox(failedOutbox);
-          return 1;
-        }
-        const failedOutbox =
-          this.#state.rejectInboundMessageAndReleaseLeaseWithOutbox({
-            accountId: this.#session.botId,
-            controllerUserId: this.#session.controllerUserId,
-            lease: lease.lease,
-            messageId: input.messageId,
-            outbox: {
-              body: CODEX_THREAD_RESUME_FAILED_TEXT,
-              clientId: this.#inboundReplyClientId(input.messageId),
-              contextToken: input.contextToken,
-              createdAtMs: this.#now(),
-              targetUserId: this.#session.controllerUserId,
-            },
-          });
-        if (!failedOutbox) return 0;
-        await this.#cleanupMedia(dedupeKey);
-        await this.#sendPersistedOutbox(failedOutbox);
-        return 1;
-      } finally {
-        this.#leases.release(lease.lease);
-        await this.#drainQueuedTurns();
-      }
-    }
-
-    let admission: InboundDispatchAdmission;
-    try {
-      admission = this.#state.admitInboundDispatchWithLease({
-        accountId: this.#session.botId,
-        body: serializedInput,
-        contextToken: input.contextToken,
-        controllerUserId: this.#session.controllerUserId,
-        createdAtMs: nowMs,
-        dedupeKey,
-        lease: lease.lease,
-        maxActiveDispatches: MAX_ACTIVE_BRIDGE_TURNS,
-        messageId: input.messageId,
-        operationId,
-        threadId: route.threadId,
-      });
-    } catch (error) {
-      this.#leases.release(lease.lease);
-      await this.#drainQueuedTurns();
-      throw error;
-    }
-    if (admission.kind === "terminal") {
-      await this.#drainQueuedTurns();
-      return 0;
-    }
-    if (admission.kind === "queued") {
-      applyRouteBinding();
-      return notifyQueued(admission.queued);
-    }
-    applyRouteBinding();
-
-    let started: { turn: { id: string } };
-    try {
-      started = await this.#codex.startTurn({
-        ...(input.turnInput.attachments.length > 0
-          ? { attachments: input.turnInput.attachments }
-          : {}),
-        clientUserMessageId: dedupeKey,
-        text: input.turnInput.text,
-        threadId: route.threadId,
-      });
-    } catch (error) {
-      if (!(error instanceof CodexOutcomeUnknownError)) {
-        await this.#completeRejectedDispatch({
-          dedupeKey,
-          lease: lease.lease,
-          operationId,
-          contextToken: input.contextToken,
-        });
-        await this.#drainQueuedTurns();
-        return 1;
-      }
-      this.#state.markDispatchUnknown(operationId, this.#now());
-      await this.#persistUnknownDiagnostic(
-        input.contextToken,
-        operationId,
-        CODEX_OUTCOME_UNKNOWN_TEXT,
-      );
-      return 1;
-    }
-    this.#leases.claimBridgeTurn({
-      instanceId: this.#bridgeInstanceId,
-      threadId: route.threadId,
-      turnId: started.turn.id,
-    });
-    if (
-      !this.#leases.isHeldBy({
-        instanceId: this.#bridgeInstanceId,
-        operationId,
-        owner: "bridge",
-        threadId: route.threadId,
-        turnId: started.turn.id,
-      })
-    ) {
-      this.#state.markDispatchUnknown(
-        operationId,
-        this.#now(),
-        started.turn.id,
-      );
-      await this.#persistUnknownDiagnostic(
-        input.contextToken,
-        operationId,
-        HOOK_GUARD_UNKNOWN_TEXT,
-      );
-      return 1;
-    }
-    this.#state.markDispatchAccepted(operationId, started.turn.id, this.#now());
-    this.#beginTyping(started.turn.id, input.contextToken);
-    return 0;
   }
 
   async #reconcileDispatchLeases(): Promise<void> {
@@ -2739,6 +2566,7 @@ export class BridgeEngine {
         continue;
       }
       leasedOperations.add(lease.operationId);
+      if (this.#scheduler?.isSubmitting(lease.operationId)) continue;
       const dispatch = this.#state.getDispatchIntent(lease.operationId);
       if (!dispatch) {
         if (this.#activeControlOperationId(lease.threadId) === lease.operationId) {
@@ -2839,6 +2667,7 @@ export class BridgeEngine {
       const threadLease = this.#leases.getLease(dispatch.threadId);
       if (
         leasedOperations.has(dispatch.operationId) ||
+        this.#scheduler?.isSubmitting(dispatch.operationId) ||
         (threadLease !== null && dispatch.status !== "accepted") ||
         (dispatch.status !== "accepted" && dispatch.status !== "unknown")
       ) {
@@ -2901,219 +2730,7 @@ export class BridgeEngine {
       }
     }
 
-    if (releasedWork) await this.#drainQueuedTurns();
-  }
-
-  async #drainQueuedTurns(): Promise<void> {
-    if (
-      this.#closing ||
-      !this.#bridgeInstanceId ||
-      (!this.#codex?.ensureThread && !this.#codex?.resumeThread) ||
-      !this.#leases
-    ) {
-      return;
-    }
-
-    let rescan = true;
-    while (rescan) {
-      rescan = false;
-      for (const queued of this.#state.listQueuedTurns()) {
-        if (this.#state.countActiveDispatches() >= MAX_ACTIVE_BRIDGE_TURNS) return;
-        if (this.#state.hasActiveDispatchForThread(queued.threadId)) continue;
-        if (this.#state.getDesktopTurnObservation(queued.threadId)) continue;
-        const contextToken =
-          queued.contextToken ||
-          this.#state.getILinkState(this.#session.botId)?.contextToken;
-        if (!contextToken) continue;
-        const head = this.#state.peekQueuedTurn(queued.threadId);
-        if (
-          !head ||
-          head.id !== queued.id ||
-          head.dedupeKey !== queued.dedupeKey
-        ) {
-          continue;
-        }
-        try {
-          parseDurableTurnInput(queued.body);
-        } catch {
-          const failedOutbox = this.#state.rejectQueuedTurnWithOutbox({
-            dedupeKey: queued.dedupeKey,
-            queuedTurnId: queued.id,
-            threadId: queued.threadId,
-            outbox: {
-              body: inboundFailureText("invalid-media"),
-              clientId: queuedFailureClientId(queued.dedupeKey, "invalid-input"),
-              contextToken,
-              createdAtMs: this.#now(),
-              targetUserId: this.#session.controllerUserId,
-            },
-          });
-          if (!failedOutbox) {
-            rescan = true;
-            continue;
-          }
-          await this.#cleanupMedia(queued.dedupeKey);
-          await this.#sendPersistedOutbox(failedOutbox);
-          continue;
-        }
-
-        const operationId = this.#newId();
-        const lease = this.#leases.tryAcquire({
-          createdAtMs: this.#now(),
-          instanceId: this.#bridgeInstanceId,
-          operationId,
-          owner: "bridge",
-          threadId: queued.threadId,
-          turnId: null,
-        });
-        if (!lease.acquired) continue;
-
-        try {
-          await this.#ensureThread(queued.threadId);
-        } catch (error) {
-          let failedOutbox: OutboxItem | null;
-          try {
-            failedOutbox =
-              this.#state.rejectQueuedTurnAndReleaseLeaseWithOutbox({
-                dedupeKey: queued.dedupeKey,
-                lease: lease.lease,
-                queuedTurnId: queued.id,
-                threadId: queued.threadId,
-                outbox: {
-                  body: isMissingThreadError(error)
-                    ? MISSING_THREAD_TEXT
-                    : CODEX_THREAD_RESUME_FAILED_TEXT,
-                  clientId: queuedFailureClientId(
-                    queued.dedupeKey,
-                    isMissingThreadError(error)
-                      ? "missing-thread"
-                      : "resume-failed",
-                  ),
-                  contextToken,
-                  createdAtMs: this.#now(),
-                  targetUserId: this.#session.controllerUserId,
-                },
-              });
-          } catch {
-            this.#leases.release(lease.lease);
-            continue;
-          }
-          rescan = true;
-          if (!failedOutbox) continue;
-          await this.#cleanupMedia(queued.dedupeKey);
-          if (isMissingThreadError(error)) {
-            const binding = this.#state.getBinding(this.#now());
-            if (binding?.threadId === queued.threadId) {
-              this.#state.clearNavigationRoutes();
-            }
-          }
-          await this.#sendPersistedOutbox(failedOutbox);
-          continue;
-        }
-        if (this.#closing) {
-          this.#leases.release(lease.lease);
-          return;
-        }
-
-        let dispatch: DispatchIntent;
-        try {
-          const promotion = this.#state.promoteQueuedTurnWithLease({
-            contextToken,
-            createdAtMs: this.#now(),
-            dedupeKey: queued.dedupeKey,
-            lease: lease.lease,
-            maxActiveDispatches: MAX_ACTIVE_BRIDGE_TURNS,
-            operationId,
-            queuedTurnId: queued.id,
-            threadId: queued.threadId,
-          });
-          if (promotion.kind !== "promoted") {
-            if (promotion.kind === "stale") rescan = true;
-            continue;
-          }
-          dispatch = promotion.dispatch;
-        } catch {
-          this.#leases.release(lease.lease);
-          continue;
-        }
-
-        const dispatchContextToken = dispatch.contextToken || contextToken;
-        let dispatchInput: DurableTurnInput;
-        try {
-          if (dispatch.body === null) throw new Error("missing queued body");
-          dispatchInput = parseDurableTurnInput(dispatch.body);
-        } catch {
-          await this.#completeRejectedDispatch({
-            contextToken: dispatchContextToken,
-            dedupeKey: dispatch.dedupeKey,
-            lease: lease.lease,
-            operationId,
-          });
-          continue;
-        }
-
-        let started: { turn: { id: string } };
-        try {
-          started = await this.#codex.startTurn({
-            ...(dispatchInput.attachments.length > 0
-              ? { attachments: dispatchInput.attachments }
-              : {}),
-            clientUserMessageId: dispatch.dedupeKey,
-            text: dispatchInput.text,
-            threadId: dispatch.threadId,
-          });
-        } catch (error) {
-          if (!(error instanceof CodexOutcomeUnknownError)) {
-            await this.#completeRejectedDispatch({
-              contextToken: dispatchContextToken,
-              dedupeKey: dispatch.dedupeKey,
-              lease: lease.lease,
-              operationId,
-            });
-            continue;
-          }
-          this.#state.markDispatchUnknown(operationId, this.#now());
-          await this.#persistUnknownDiagnostic(
-            dispatchContextToken,
-            operationId,
-            CODEX_OUTCOME_UNKNOWN_TEXT,
-          );
-          continue;
-        }
-        this.#leases.claimBridgeTurn({
-          instanceId: this.#bridgeInstanceId,
-          threadId: dispatch.threadId,
-          turnId: started.turn.id,
-        });
-        if (
-          !this.#leases.isHeldBy({
-            instanceId: this.#bridgeInstanceId,
-            operationId,
-            owner: "bridge",
-            threadId: dispatch.threadId,
-            turnId: started.turn.id,
-          })
-        ) {
-          this.#state.markDispatchUnknown(
-            operationId,
-            this.#now(),
-            started.turn.id,
-          );
-          await this.#persistUnknownDiagnostic(
-            dispatchContextToken,
-            operationId,
-            HOOK_GUARD_UNKNOWN_TEXT,
-          );
-          continue;
-        }
-        this.#state.markDispatchAccepted(
-          operationId,
-          started.turn.id,
-          this.#now(),
-        );
-        this.#beginTyping(started.turn.id, dispatchContextToken);
-      }
-    }
+    if (releasedWork) await this.scheduleQueuedTurns();
   }
 
   #beginTyping(turnId: string, contextToken: string): void {
@@ -3238,40 +2855,6 @@ export class BridgeEngine {
     }
   }
 
-  async #completeRejectedDispatch(input: {
-    contextToken: string;
-    dedupeKey: string;
-    lease: TurnLease;
-    operationId: string;
-  }): Promise<void> {
-    const rejectedOutbox = this.#state.rejectPendingDispatchWithOutbox({
-      operationId: input.operationId,
-      outbox: {
-        body: CODEX_SUBMISSION_REJECTED_TEXT,
-        clientId: `codex-ilink:${input.operationId}:rejected`,
-        contextToken: input.contextToken,
-        createdAtMs: this.#now(),
-        targetUserId: this.#session.controllerUserId,
-      },
-    });
-    if (!this.#leases?.release(input.lease)) {
-      throw new Error("E_BRIDGE_REJECTED_LEASE_RELEASE");
-    }
-    await this.#cleanupMedia(input.dedupeKey);
-    await this.#sendPersistedOutbox(rejectedOutbox);
-  }
-
-  async #sendPersistedOutbox(item: OutboxItem): Promise<void> {
-    if (item.status === "confirmed") return;
-    if (item.body === null) throw new Error("pending rejected reply has no body");
-    try {
-      await this.#send(item.contextToken, item.body, item.clientId);
-    } catch {
-      // The rejection and its reply are persisted atomically. The outbox
-      // worker owns replay while later FIFO work remains free to continue.
-    }
-  }
-
   #dedupeKey(messageId: string): string {
     return `${this.#session.botId}/${this.#session.controllerUserId}/${messageId}`;
   }
@@ -3350,21 +2933,6 @@ function outboundMediaFailureText(error: unknown): string {
   if (message === "E_OUTBOUND_MEDIA_CHANGED") return "文件在读取时发生变化";
   if (message === "E_OUTBOUND_MEDIA_PATH") return "本地路径格式不安全";
   return "本地路径无效或不可访问";
-}
-
-function inboundFailureText(code: DurableInboundFailureCode): string {
-  switch (code) {
-    case "download-failed":
-      return "❌ 微信附件下载失败（网络或 CDN 异常），请稍后重发。";
-    case "invalid-media":
-      return "❌ 微信附件无效、解密或本地保存失败，未发送给 Codex。";
-    case "too-large":
-      return "❌ 微信附件超过 100 MB，未发送给 Codex。";
-    case "voice-transcript-missing":
-      return "❌ 这条语音没有微信转写文本；当前 Codex 任务不能直接接收音频，请开启语音转文字后重发。";
-    case "unsupported-media":
-      return "❌ 此消息包含当前不支持或不完整的媒体，未发送给 Codex。";
-  }
 }
 
 function finalAgentText(
@@ -3447,11 +3015,6 @@ function codexHttpStatusCode(
 
 function turnFailureKey(threadId: string, turnId: string): string {
   return JSON.stringify([threadId, turnId]);
-}
-
-function isMissingThreadError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /no rollout found for thread id/iu.test(message);
 }
 
 function findThreadTurn(
@@ -3595,17 +3158,6 @@ function formatBatchApprovalConfirmation(
     ...approvals.map((approval) => `${approval.code}：${approval.summary}`),
     `两分钟内回复 ${command}#${confirmationCode} 确认；之后新增的审批不包含在内。`,
   ].join("\n");
-}
-
-function queuedFailureClientId(
-  dedupeKey: string,
-  reason: "invalid-input" | "missing-thread" | "resume-failed",
-): string {
-  const identity = createHash("sha256")
-    .update(dedupeKey, "utf8")
-    .digest("hex")
-    .slice(0, 32);
-  return `codex-ilink:queued:${identity}:${reason}`;
 }
 
 function approvalsReviewerValue(

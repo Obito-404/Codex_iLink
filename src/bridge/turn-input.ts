@@ -105,3 +105,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function invalidTurnInput(): Error {
   return new Error("E_TURN_INPUT_INVALID");
 }
+
+export function inboundFailureText(code: DurableInboundFailureCode): string {
+  switch (code) {
+    case "download-failed":
+      return "❌ 微信附件下载失败（网络或 CDN 异常），请稍后重发。";
+    case "invalid-media":
+      return "❌ 微信附件无效、解密或本地保存失败，未发送给 Codex。";
+    case "too-large":
+      return "❌ 微信附件超过 100 MB，未发送给 Codex。";
+    case "voice-transcript-missing":
+      return "❌ 这条语音没有微信转写文本；当前 Codex 任务不能直接接收音频，请开启语音转文字后重发。";
+    case "unsupported-media":
+      return "❌ 此消息包含当前不支持或不完整的媒体，未发送给 Codex。";
+  }
+}

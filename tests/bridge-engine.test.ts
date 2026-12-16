@@ -4671,6 +4671,75 @@ test("a queue inserted after its blocker releases schedules without another even
   }
 });
 
+for (const source of ["inbound", "queued"] as const) {
+  test(`reconciliation preserves a live ${source} lease while Codex resumes`, async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "codex-ilink-resuming-"));
+    const path = join(directory, "state.sqlite");
+    const state = new SqliteState(path);
+    const leases = new SqliteTurnLeaseStore(path);
+    state.bindController({ accountId: "bot-a", boundAtMs: 1, userId: "controller-a" });
+    let resume!: () => void;
+    let signalPaused!: () => void;
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    const paused = new Promise<void>((resolve) => { signalPaused = resolve; });
+    let reads = 0;
+    const started: string[] = [];
+    const bridge = new BridgeEngine({
+      bridgeInstanceId: "owner",
+      codex: {
+        async resumeThread(id) {
+          signalPaused();
+          await gate;
+          return { thread: { id } };
+        },
+        async readThread() {
+          reads++;
+          return { thread: { status: "idle", turns: [] } };
+        },
+        async startTurn(input) {
+          started.push(input.text);
+          return { turn: { id: "started" } };
+        },
+      },
+      ilink: { async sendText({ clientId }) { return { accepted: true, clientId }; } },
+      leases,
+      mainThreadId: "thread-main",
+      newId: () => "resuming-operation",
+      now: () => 9_000,
+      session,
+      state,
+    });
+    t.after(() => {
+      bridge.close();
+      leases.close();
+      state.close();
+      rmSync(directory, { force: true, recursive: true });
+    });
+    if (source === "queued") {
+      state.enqueueQueuedTurn({
+        body: turnBody("hello"),
+        contextToken: "ctx",
+        createdAtMs: 8_000,
+        dedupeKey: "queued",
+        threadId: "thread-main",
+      });
+    }
+    const work = source === "queued" ? bridge.scheduleQueuedTurns()
+      : bridge.ingestBatch({ cursor: "next", messages: [textMessage(67, "hello")] });
+    try {
+      await paused;
+      await bridge.reconcilePendingWork();
+      assert.equal(leases.getLease("thread-main")?.operationId, "resuming-operation");
+      assert.equal(reads, 0);
+    } finally {
+      resume();
+      await work;
+    }
+    assert.deepEqual(started, ["hello"]);
+    assert.equal(leases.getLease("thread-main")?.turnId, "started");
+  });
+}
+
 test("a failed pre-dispatch owner wakes work queued behind its lease", async () => {
   const directory = mkdtempSync(join(tmpdir(), "codex-ilink-owner-wakeup-"));
   const databasePath = join(directory, "state.sqlite");

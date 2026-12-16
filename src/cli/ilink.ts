@@ -56,16 +56,26 @@ const START_TIMEOUT_MS = 60_000;
 const STOP_TIMEOUT_MS = 45_000;
 const STATUS_RETRY_MS = 100;
 
+const STARTUP_COMMANDS = `  ilink startup status   查看登录后自动启动状态（默认）
+  ilink startup enable   开启登录后自动启动
+  ilink startup disable  取消登录后自动启动，当前 Bridge 继续运行`;
+
+const STARTUP_HELP = `用法: ilink startup [status|enable|disable]
+
+${STARTUP_COMMANDS}`;
+
 export const CLI_HELP = `用法: ilink <command>
 
   config  查看或修改超时配置
   setup   完成插件安装、微信绑定并启动 Bridge
   login   扫码绑定唯一微信用户；失效时用 login --force
   start   在后台启动微信 Bridge
-  startup 管理登录后自动启动
   status  查看 Bridge 状态
   doctor  检查运行环境、Guard、绑定与启动状态
-  stop    优雅停止后台 Bridge`;
+  stop    优雅停止后台 Bridge
+
+登录后自动启动
+${STARTUP_COMMANDS}`;
 
 export type CliIo = {
   error(message: string): void;
@@ -239,6 +249,10 @@ export async function runSetupInstallation(
   return 0;
 }
 
+function isHelpArgument(arg: string | undefined): boolean {
+  return arg === "help" || arg === "--help" || arg === "-h";
+}
+
 export async function runCli(
   argv: readonly string[],
   options: {
@@ -249,8 +263,12 @@ export async function runCli(
   const io = options.io ?? console;
   const commands = options.commands ?? productionCommands(io);
   const command = argv[0];
-  if (!command || command === "help" || command === "--help" || command === "-h") {
+  if (!command || isHelpArgument(command)) {
     io.log(CLI_HELP);
+    return 0;
+  }
+  if (command === "startup" && argv.length === 2 && isHelpArgument(argv[1])) {
+    io.log(STARTUP_HELP);
     return 0;
   }
   if (
@@ -843,7 +861,7 @@ async function startupCommand(
     args.length > 1 ||
     (action !== "status" && action !== "enable" && action !== "disable")
   ) {
-    io.error("用法: ilink startup [status|enable|disable]");
+    io.error(STARTUP_HELP);
     return 2;
   }
   if (action === "enable") {

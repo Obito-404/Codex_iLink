@@ -113,6 +113,26 @@ test("CLI help is concise and does not invoke a command", async () => {
   }
 });
 
+test("main and startup help list all login actions without touching the task", async () => {
+  for (const argv of [["--help"], ["startup", "--help"], ["startup", "-h"], ["startup", "help"]]) {
+    const calls: string[] = [];
+    const output: string[] = [];
+    const code = await runCli(argv, {
+      commands: fixtureCommands(calls),
+      io: { error: (message) => assert.fail(message), log: (message) => output.push(message) },
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(calls, []);
+    assert.equal(output.length, 1);
+    const help = output[0]!;
+    for (const action of ["status", "enable", "disable"]) {
+      assert.ok(help.includes(`ilink startup ${action}`));
+    }
+    assert.match(help, /startup disable.*当前 Bridge 继续运行/u);
+    if (argv[0] === "startup") assert.doesNotMatch(help, /doctor/u);
+  }
+});
+
 test("CLI forwards the startup action", async () => {
   const calls: string[] = [];
   assert.equal(

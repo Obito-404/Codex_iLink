@@ -48,9 +48,10 @@ ilink doctor             # 检查环境、Guard、绑定和状态库
 ilink login --force      # 微信登录失效后重新扫码
 ilink stop               # 停止 Bridge
 ilink start              # 启动 Bridge
+ilink startup --help     # 查看登录后自动启动的所有命令
 ilink startup status     # 查看当前用户登录启动状态
 ilink startup enable     # 启用当前用户登录启动
-ilink startup disable    # 禁用当前用户登录启动
+ilink startup disable    # 取消登录后自动启动，当前 Bridge 继续运行
 ilink config             # 查看 Desktop 当前新任务权限与超时配置
 ```
 

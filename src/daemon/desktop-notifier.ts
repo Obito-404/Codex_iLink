@@ -249,8 +249,7 @@ function formatDesktopNotification(
   } else {
     result.push(
       "",
-      "只有一条新通知时，直接回复即可继续这个会话；多条通知请先选择。",
-      "⚠️ 通过微信继续的新对话，需要重启 Codex App 后才能在桌面端看到。",
+      "只有一条可回复的通知时，30 分钟内直接回复即可继续原会话。有多条时，请先选会话。",
     );
   }
   return result.join("\n");

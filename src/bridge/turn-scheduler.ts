@@ -29,7 +29,7 @@ const CODEX_THREAD_RESUME_FAILED_TEXT =
 const WRITER_WAIT_TEXT =
   "原会话正在被另一个 Codex 进程占用。这条消息已排队，90 秒内释放会自动接续，请等后续回复。";
 const WRITER_CONFLICT_TEXT =
-  "❌ 等待原会话释放超时，本条消息未执行。若 Desktop 仍占用该会话，请等任务结束后从系统托盘完全退出，再在微信重发。";
+  "❌ 等待原会话释放超时，本条消息未执行。当前未能使用 Codex 的消息队列，请稍后重发。";
 
 type SchedulerOptions = {
   beginTyping(turnId: string, contextToken: string): void;
@@ -58,7 +58,7 @@ type Candidate = {
 );
 
 type Outcome =
-  | "started" | "unknown" | "rejected" | "stale" | "blocked" | "queued"
+  | "submitted" | "unknown" | "rejected" | "stale" | "blocked" | "queued"
   | "waiting-for-writer";
 
 /** Immediate and queued work share lease acquisition, thread setup, submission
@@ -125,7 +125,7 @@ export class TurnScheduler {
       await this.drain();
       throw error;
     }
-    if (outcome === "started" || outcome === "blocked" || outcome === "waiting-for-writer") return 0;
+    if (outcome === "submitted" || outcome === "blocked" || outcome === "waiting-for-writer") return 0;
     if (outcome !== "unknown") await this.drain();
     return outcome === "stale" ? 0 : 1;
   }
@@ -342,7 +342,6 @@ export class TurnScheduler {
     if (!codex.queueTurn || dispatch.body === null) throw new Error("E_DESKTOP_QUEUE_INPUT");
     const input = parseDurableTurnInput(dispatch.body);
     const clientUserMessageId = desktopQueueClientId(operationId);
-    let notice = "已排进电脑上的原聊天，答完会发回微信。";
     try {
       await codex.queueTurn({
         ...(input.attachments.length ? { attachments: input.attachments } : {}),
@@ -357,12 +356,16 @@ export class TurnScheduler {
         return "rejected";
       }
       // The request may have reached Codex. Observe by client ID, never replay.
-      notice = "还没确认电脑是否收到这条消息，正在核对，请先别重发。";
+      if (state.getDispatchIntent(operationId)?.status === "pending") {
+        await send(
+          contextToken,
+          "还没确认电脑是否收到这条消息，正在核对，请先别重发。",
+          clientUserMessageId + ":notice",
+        );
+        return "unknown";
+      }
     }
-    if (state.getDispatchIntent(operationId)?.status === "pending") {
-      await send(contextToken, notice, clientUserMessageId + ":notice");
-    }
-    return "queued";
+    return "submitted";
   }
 
   async expireDesktopQueue(dispatch: DispatchIntent): Promise<boolean> {
@@ -443,7 +446,7 @@ export class TurnScheduler {
     }
     state.markDispatchAccepted(operationId, turnId, now());
     this.#options.beginTyping(turnId, contextToken);
-    return "started";
+    return "submitted";
   }
 
   async #finishRejection(dedupeKey: string, item: OutboxItem): Promise<void> {

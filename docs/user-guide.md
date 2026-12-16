@@ -73,7 +73,7 @@ ilink setup
 
 首个稳定版发布后，把 `@next` 替换为 `@latest`。
 
-升级后需要刷新或重启 Codex Desktop。如果 Hook 定义发生变化，Codex 会因 hash 变化将它重新标记为待审核，此时需要在 Hooks 页面再次确认。
+如果本次升级安装或更新了 Guard 的 Hook 定义，请刷新 Codex Desktop，并在 Hooks 页面确认新的定义。只更新 Bridge 时，启动新版 Bridge 后就能继续在微信使用。
 
 ## 微信命令
 
@@ -152,7 +152,9 @@ ilink config reset
 
 可以。只有一条可回复的完成或失败通知时，30 分钟内在微信直接回复即可。过了时间，或有多条通知时，发 `p` 看项目，用 `p` 加编号选项目。再发 `s` 看会话列表，用 `s` 加编号进入原聊天，例如 `s2`。
 
-电脑还占着这条聊天时，支持消息队列的 Codex 会在原聊天里接着回答。看到“已排进电脑上的原聊天”后，等微信收到结果就好。电脑可以锁屏，保持开机、联网并让 Codex 和 iLink 继续运行。电脑执行的这一轮沿用原聊天的设置，部分审批和中断操作仍需在电脑端处理。
+保持 Codex Desktop 打开即可。当它还管理着这条聊天时，iLink 会把微信回复交给 Codex 的消息队列。上一轮结束后，Codex 在同一条聊天里接着执行，Desktop 会显示本轮问答，最终结果也会发回微信。电脑可以锁屏，保持开机、联网，并让 Codex 和 iLink 继续运行。
+
+此方式适用于 `v0.1.0-rc.6` 之后的源码和包含此改动的构建，需要 Codex 支持消息队列。这一轮沿用原会话的设置，部分审批和中断操作仍需在电脑端处理。
 
 ### Codex 的已安排任务会推送到微信吗？
 
@@ -200,7 +202,7 @@ Guard 只在本机 `%LOCALAPPDATA%\Codex_iLink\logs\guard-last-block.json` 覆�
 
 如果当前 Codex 不支持队列或暂时无法读取队列，iLink 会等候原聊天释放，最多 90 秒。收到明确的超时未执行提示后再重发。
 
-先执行 `ilink doctor`，确认 `Codex iLink Guard` 显示为“已安装并启用”。刷新或重启 Codex Desktop，并在 Hooks 信任页面确认内部 ID `codex-ilink-probe` 已人工允许。`doctor` 无法读取或代替这项人工信任。
+先执行 `ilink doctor`，核对 `Codex iLink Guard` 的安装、启用和 Hooks 信任状态。如果 Guard 刚安装或更新，请刷新 Codex Desktop，并在 Hooks 页面确认内部 ID `codex-ilink-probe` 已获信任。这一步需要你在 Desktop 中审核。
 
 如果插件缺失或未启用，再执行：
 

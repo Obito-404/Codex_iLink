@@ -102,10 +102,13 @@ test("an away Desktop completion is durably queued once without opening a route"
     });
 
     assert.equal(await notifier.notifyTerminal(stopEvent, "completed"), "queued");
+    const body = state.listPendingOutbox()[0]?.body ?? "";
     assert.match(
-      state.listPendingOutbox()[0]?.body ?? "",
-      /Codex Desktop 任务已完成[\s\S]*后台任务[\s\S]*你问：请检查登录问题并给出修复方案。[\s\S]*Codex：已经修复登录状态过期后无法重新认证的问题。[\s\S]*只有一条新通知时，直接回复即可继续这个会话；多条通知请先选择。[\s\S]*重启 Codex App/u,
+      body,
+      /Codex Desktop 任务已完成[\s\S]*后台任务[\s\S]*你问：请检查登录问题并给出修复方案。[\s\S]*Codex：已经修复登录状态过期后无法重新认证的问题。/u,
     );
+    assert.match(body, /30 分钟内直接回复即可继续原会话/u);
+    assert.doesNotMatch(body, /重启/u);
     assert.deepEqual(state.listLiveNotificationRoutes(10_001), []);
     assert.equal(
       await notifier.notifyTerminal(stopEvent, "completed"),
@@ -185,7 +188,8 @@ test("an automation completion bypasses presence and keeps a reply route identit
     assert.doesNotMatch(pending[0]?.body ?? "", /你问：/u);
     assert.doesNotMatch(pending[0]?.body ?? "", /inbox-item/u);
     assert.match(pending[0]?.clientId ?? "", /^codex-ilink:automation:/u);
-    assert.match(pending[0]?.body ?? "", /直接回复即可继续这个会话/u);
+    assert.match(pending[0]?.body ?? "", /30 分钟内直接回复即可继续原会话/u);
+    assert.doesNotMatch(pending[0]?.body ?? "", /重启/u);
     assert.equal(
       await notifier.notifyTerminal(stopEvent, "completed", {
         origin: "automation",

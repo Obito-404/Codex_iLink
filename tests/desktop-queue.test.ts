@@ -105,7 +105,7 @@ async function fixture(t: TestContext) {
     settings, sent, queued, turns, deleted, state, leases,
     async poll(id?: number, text = "continue this conversation") {
       if (id) inbound = { id, text };
-      await daemon.pollOnce();
+      return daemon.pollOnce();
     },
     async restart() {
       await daemon.stop();
@@ -138,9 +138,10 @@ for (const pollFirst of [true, false]) {
   test("a desktop-owned reply completes once with " + (pollFirst ? "poll before Stop" : "Stop before poll"), async (t) => {
     const f = await fixture(t);
     f.settings.present = !pollFirst;
-    await f.poll(1);
+    assert.deepEqual(await f.poll(1), { accepted: 1, sent: 0 });
     assert.equal(f.state.getBinding(1_000)?.threadId, threadId);
-    assert.match(f.sent[0]?.text ?? "", /原聊天/u);
+    assert.equal(f.sent.length, 0);
+    assert.deepEqual(f.state.listPendingOutbox(), []);
     assert.equal(f.queued[0]?.text, "continue this conversation");
     assert.equal(f.queued[0]?.clientUserMessageId.includes("controller"), false);
     await f.restart();
@@ -155,7 +156,7 @@ for (const pollFirst of [true, false]) {
     const turn = f.begin("turn-1");
     f.settings.now += 200_000;
     await f.poll();
-    assert.equal(f.sent.length, 1, "an external interrupted/null snapshot is still running");
+    assert.equal(f.sent.length, 0, "an external interrupted/null snapshot is still running");
     assert.equal(f.state.countActiveDispatches(), 1);
     assert.deepEqual(f.deleted, []);
     turn.status = "completed";
@@ -168,8 +169,7 @@ for (const pollFirst of [true, false]) {
     await f.poll();
     assert.equal(f.leases.getLease(threadId), null);
     assert.equal(f.state.countActiveDispatches(), 0);
-    assert.equal(f.sent.length, 2);
-    assert.deepEqual(f.sent[1], { contextToken: "ctx-1", text: "answer to turn-1" });
+    assert.deepEqual(f.sent, [{ contextToken: "ctx-1", text: "answer to turn-1" }]);
     assert.equal(f.state.listLiveNotificationRoutes(f.settings.now).length, 0);
     assert.equal(f.state.listPendingDesktopNotifications().length, 0);
   });
@@ -215,7 +215,7 @@ test("desktop winning the dequeue race still delivers the answer without a false
   await f.poll(1);
   f.settings.now += 90_000;
   await f.poll();
-  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent.length, 0);
   f.begin("won-race").status = "completed";
   await f.poll();
   assert.equal(f.sent.at(-1)?.text, "answer to won-race");
@@ -227,7 +227,7 @@ test("a real interruption is distinguished from a running turn by persisted comp
   await f.poll(1);
   const turn = f.begin("stopped");
   await f.poll();
-  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent.length, 0);
   turn.completedAt = 2;
   await f.poll();
   assert.equal(f.state.countActiveDispatches(), 0);

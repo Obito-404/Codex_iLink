@@ -8,11 +8,12 @@
 
 Codex iLink 让你在微信里继续使用 Windows 电脑上的 Codex。
 
-选择项目后，你可以新建任务，也可以继续 Codex Desktop 里的已有任务。微信与 Desktop 使用同一个 `thread_id`，看到的是同一份历史，不是两套相互复制的对话。
+选择项目后，你可以新建任务，也可以继续 Codex Desktop 里的已有任务。微信和 Desktop 共用原会话的上下文和历史记录。
 
 - 在微信发送文字、图片、文件或视频，并接收 Codex 生成的文件。
 - 锁屏、关闭显示器或离开电脑后，本机任务仍可继续执行。
 - Codex Desktop 的已安排任务完成、失败或中断后，即使你正在电脑前也会把结果推送到微信。
+- 收到可回复的任务通知，可以在微信接着问。原会话仍在 Codex Desktop 中打开时，电脑端会显示这一轮的执行和问答，最终结果也会发回微信。[查看适用版本和用法](./docs/user-guide.md#电脑还开着原聊天能在微信接着聊吗)
 - 使用“替我审批”时，Codex 自己处理可自动审核的操作；只有真正等待用户决定的请求才会发送微信审批。
 - Bridge 持久化路由、队列和待发送结果，不保存第二份完整聊天记录。
 
@@ -21,7 +22,7 @@ Codex iLink 让你在微信里继续使用 Windows 电脑上的 Codex。
 
 ![Codex iLink 系统架构](./docs/assets/codex-ilink-architecture.png)
 
-[下载后本地打开交互式架构图](./docs/diagrams/codex-ilink-architecture.html) · [查看完整消息时序](./docs/assets/codex-ilink-message-flow.png)
+[下载后本地打开交互式架构图](./docs/diagrams/codex-ilink-architecture.html) · [查看 Bridge 直接执行回合的时序](./docs/assets/codex-ilink-message-flow.png)
 
 ## 平台与要求
 
@@ -81,7 +82,7 @@ ilink status
 ## 工作方式
 
 1. Bridge 从腾讯 iLink 长轮询接收唯一绑定控制者的消息，并在同一事务中完成去重、路由和游标推进。
-2. 微信回合通过常驻 Codex App Server 恢复或创建持久化任务；已有任务继承 Codex 保存的历史、模型、工作目录和权限。
+2. Bridge 用常驻 Codex App Server 恢复或创建任务。已有会话正在由 Desktop 管理时，Bridge 可以把微信输入交给 Codex 的消息队列，由 Desktop 在原会话执行。已有任务沿用原来的历史、模型、工作目录和权限。
 3. `Codex iLink Guard` 用 Hooks 和当前用户 Named Pipe 感知 Desktop 生命周期，并与 Bridge 按 `thread_id` 竞争原子租约，避免同一任务并发写入。
 4. 最终正文和显式登记的附件一起进入 Outbox；网络失败可以重试，提交结果未知的输入不会自动重跑。
 
@@ -95,6 +96,7 @@ ilink status
 | --- | --- |
 | 管理命令、升级与启动项 | [日常管理](./docs/user-guide.md#日常管理) |
 | 微信短命令 | [微信命令](./docs/user-guide.md#微信命令) |
+| 从微信续聊原任务 | [电脑保持打开时继续原聊天](./docs/user-guide.md#电脑还开着原聊天能在微信接着聊吗) |
 | 图片、文件、视频与出站附件 | [图片和文件](./docs/user-guide.md#图片和文件) |
 | 新任务权限与超时 | [权限与超时](./docs/user-guide.md#权限与超时) |
 | 常见故障 | [故障排查](./docs/user-guide.md#故障排查) |

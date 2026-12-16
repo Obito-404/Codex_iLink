@@ -73,8 +73,8 @@ flowchart LR
 
 ### 3.3 App Server
 
-- 所有微信回合由同一个常驻 App Server 执行。Bridge 不覆盖 Codex 的功能开关或插件配置，也不拼装自定义 Sandbox；每次 `thread/start` 前即时读取 Desktop 当前权限选择并提交已验证的三字段映射，不持久化、不缓存。工具是否可用和最终权限判定仍由 Codex 完成。
-- 进入既有会话时按 `thread_id` 调用 `thread/resume`；不得携带 `permissions`、`approvalPolicy`、`approvalsReviewer` 或 Sandbox 覆盖值。会话恢复始终继承 Codex 当前持久化设置。
+- Bridge 直接发起的微信回合由同一个常驻 App Server 执行。Bridge 不覆盖 Codex 的功能开关或插件配置，也不拼装自定义 Sandbox；每次 `thread/start` 前即时读取 Desktop 当前权限选择并提交已验证的三字段映射，不持久化、不缓存。工具是否可用和最终权限判定仍由 Codex 完成。
+- 进入既有会话时按 `thread_id` 调用 `thread/resume`，省略 `permissions`、`approvalPolicy`、`approvalsReviewer` 和 Sandbox 覆盖字段，沿用 Codex 当前持久化的权限和设置。若 Codex 确认原会话已有写入者且支持消息队列，Bridge 可以只读核对目标会话后建立绑定。
 - 仅在控制者显式发送 `model<n>`、`model:<id>`、`effort<n>` 或 `effort:<level>` 时，通过 Codex 列表接口校验当前账号实际可用的选项，再用 `thread/settings/update` 修改当前共享会话的模型或 reasoning effort；不修改权限、项目默认值或全局默认值。
 - Codex 是唯一权限策略引擎和事实源。`perm` 对当前绑定的 `thread_id` 执行无权限覆盖的 `thread/resume`，只把 Codex 返回的实际审批人精简显示为“权限”；微信不重复展示 Profile、审批策略和 Sandbox。Bridge 不调用 `permissionProfile/list`，也不向 `thread/settings/update` 提交任何权限字段。
 - 已有任务权限只能在 Codex Desktop 中修改；同一任务的新设置在下一次 `perm` 或恢复时由 Bridge 重新读取。Bridge 不保存或回灌任务权限快照；权限查询失败只使该命令明确失败，不得让普通消息进入无限队列。
@@ -84,6 +84,7 @@ flowchart LR
 - Bridge 对自己发起的同一会话回合严格串行；若租约或 Desktop 活动观察显示目标任务正在执行，则消息排队。
 - Codex `0.144.4` 已实测不会拒绝两个独立 App Server 对同一 `thread_id` 的并发 `turn/start`，而且会造成历史回合错组。因此不能依赖 `idle` 预检或 Codex `Busy`。
 - 微信主任务、当前绑定任务及仍有微信工作的任务中，Desktop `UserPromptSubmit` Hook 与 Bridge 在回合开始前必须竞争同一个按 `thread_id` 命名的原子租约；Desktop 通过 Hook 获得租约后才继续，Bridge 获得租约后才调用 `turn/start`。失败方阻止或排队，不进入 Codex。
+- `thread/resume` 明确返回目标会话已有写入者、且消息队列可用时，Bridge 记录待核对的提交并释放自己的回合租约，再通过 `thread/queue/add` 把输入交给原会话。由持有写入权的 Codex 继续执行。Bridge 使用原会话编号和提交编号核对回合，成功入队时等待最终结果，提交结果未知或等待超时时给出提示。详见 [共享回合仲裁](./docs/adr/0011-shared-turns-require-an-atomic-lease.md#电脑继续执行微信发来的下一句)。
 - 当前微信所选项目中尚未受管的 Desktop 任务不参与门禁并始终放行，只在同一 SQLite 写序列中记录最小活动 turn 观察。若之后通过 `/s <n>` 进入该任务，微信回合会等待观察到精确 `Stop` 且对应 turn 可读为终态；该观察不进入 `/st` 活动任务，也不触发系统保活。其他 Desktop 项目始终放行且不记录活动观察；全项目 Stop 只用于离开通知，不改变项目选择或并发门禁。
 - App Server 的 `thread/read` 等状态读取超时只拒绝该次请求，不终止仍可能持有活动工具回合的进程；后台核验在同一连接上重试。已接受回合超过约 2 分钟仍无终态时，只向微信持久化发送一次“仍在执行”提示，不释放租约、不取消任务、不自动重试输入。
 - Bridge 未运行、仲裁关闭时，Desktop Hook 在与仲裁开关相同的 `BEGIN IMMEDIATE` 临界区内 fail-open UPSERT 当前回合；仲裁启用与 Prompt 记录因此有确定先后，Bridge 启动时不会遗漏已在途的 Desktop 回合。状态库尚不存在时由 Hook 先创建最小租约表。
@@ -209,7 +210,7 @@ flowchart LR
 - 离开：检测到锁屏时立即离开；未锁屏时连续无键鼠输入达到配置阈值后离开。
 - Desktop 回合完成时尚未达到离开阈值且完成后没有新输入，Bridge 只持久化终态通知候选并持续复查；达到离开条件后发送，完成后出现新输入则取消候选。
 - 微信发起的回合无论用户是否在场，都把最终回复发送到微信。
-- Desktop（当前 App Server `source=vscode`）发起的普通完成通知不受微信当前项目选择限制，只在离开时推送；CLI 任务不推送。通知包含项目和会话名称、最后一条用户消息的短摘要、该回合最终回答、“只有一条新通知时可直接回复”的说明，以及“微信续聊后需重启 Codex App 才能在 Desktop 看到”的提醒。
+- Desktop（当前 App Server `source=vscode`）发起的普通完成通知不受微信当前项目选择限制，只在离开时推送；CLI 任务不推送。通知包含项目和会话名称、最后一条用户消息的短摘要、该回合最终回答及回复指引。由 Desktop 在原会话执行的微信追问会直接显示在桌面端，最终结果同时投递到微信。
 - Codex 已安排任务（当前 App Server `source=vscode + threadSource=automation`）完成、失败或中断后不经过 Presence 抑制，立即以独立稳定 `client_id` 写入 Outbox 并推送微信；完成或失败通知全部分段确认后，可在 30 分钟内回复来源会话，中断通知只提示回到 Desktop。计划的创建、触发和执行仍由 Codex Desktop 官方自动化负责，Bridge 不扫描 UI、不读取私有数据库，也不替代计划任务事实源；本机项目任务仍要求电脑、Desktop 与 Bridge 保持运行。公共文档未承诺 `automation` 字面值跨版本不变，因此未知来源失败关闭并列入版本升级实机回归。
 - 当前公开 `thread/read.threadSource` 只提供线程级来源，没有经验证的逐回合计划触发标记；因此在 `threadSource=automation` 的同一线程内从 Desktop 手工续跑，可能仍被归类为已安排任务并立即推送。该限制不得作为授权判断依据，必须在 E7 保存原始 Hook `source` 并实测首跑、复跑和手工续跑；只有出现稳定、互斥的逐回合标记后才能收紧分类。
 - Desktop 失败或等待审批在离开时推送；在场时由 Desktop 呈现。

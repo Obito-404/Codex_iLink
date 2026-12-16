@@ -116,9 +116,10 @@ flowchart LR
 
 ## 5. 项目与会话发现
 
-- `/p` 只读 Codex Desktop 全局状态中的 `electron-saved-workspace-roots`，并按 `project-order` 排序；`project-order` 只排序，不会把集合外路径加入列表。
+- `p` 按 Codex Desktop 全局状态中的 `project-order` 排列项目。旧版的 `electron-saved-workspace-roots` 提供已保存的根目录，排序中的项目 ID 通过 `local-projects[id].rootPaths` 补充根目录。排序中的直接路径只用于排列已保存的根目录。
+- 缺少 `electron-saved-workspace-roots` 时，须同时有 `project-order` 和 `local-projects`。此时只列出排序中项目 ID 引用的根目录。空的 `project-order` 表示当前项目列表为空。
 - 微信只显示项目根目录名称，完整规范化路径仅保存在路由状态与短期编号快照中，供 `/p <n>`、`/s`、`/s <n>` 和 `/new` 内部路由。
-- 固定读取主状态文件，失败时只回退固定 `.bak`；字段缺失、路径非法或名称冲突时关闭本次项目列表，不扫描磁盘，也不回退为全部历史会话目录。
+- 先读取主状态文件，失败时只回退固定 `.bak`。两者都缺少必要字段或校验失败时，关闭本次项目列表，不扫描磁盘，也不回退为全部历史会话目录。
 - 项目列表是导航范围而不是新的文件权限边界；实际访问仍由目标会话的 Sandbox 与审批策略决定。
 - 专用 Inbox 工作目录是保留路径，不出现在 `/p`；它承载的线程在产品上仍属于“微信主会话”或“无项目会话”。
 - `/s` 默认按更新时间倒序显示当前项目的 10 个未归档会话；尚未选择项目时显示无项目会话，微信主会话本身不占列表编号。

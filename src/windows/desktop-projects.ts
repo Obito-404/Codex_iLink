@@ -37,17 +37,9 @@ export function readDesktopProjects(primaryPath: string): DesktopProject[] {
 export function parseDesktopProjects(value: unknown): DesktopProject[] {
   if (!isRecord(value)) throw invalidDesktopProjectState();
   const savedRoots = value["electron-saved-workspace-roots"];
-  if (!Array.isArray(savedRoots)) throw invalidDesktopProjectState();
-
-  const roots = new Map<string, string>();
-  for (const rawRoot of savedRoots) {
-    const cwd = normalizeProjectPath(rawRoot);
-    if (!cwd) throw invalidDesktopProjectState();
-    if (!roots.has(pathKey(cwd))) roots.set(pathKey(cwd), cwd);
+  if (savedRoots !== undefined && !Array.isArray(savedRoots)) {
+    throw invalidDesktopProjectState();
   }
-
-  const ordered: string[] = [];
-  const seen = new Set<string>();
   const projectOrder = value["project-order"];
   if (projectOrder !== undefined && !Array.isArray(projectOrder)) {
     throw invalidDesktopProjectState();
@@ -56,6 +48,24 @@ export function parseDesktopProjects(value: unknown): DesktopProject[] {
   if (localProjects !== undefined && !isRecord(localProjects)) {
     throw invalidDesktopProjectState();
   }
+  // Without legacy roots, trust only the IDs in project-order.
+  // local-projects can still contain workspaces removed from the sidebar.
+  if (
+    savedRoots === undefined &&
+    (projectOrder === undefined || localProjects === undefined)
+  ) {
+    throw invalidDesktopProjectState();
+  }
+
+  const roots = new Map<string, string>();
+  for (const rawRoot of savedRoots ?? []) {
+    const cwd = normalizeProjectPath(rawRoot);
+    if (!cwd) throw invalidDesktopProjectState();
+    if (!roots.has(pathKey(cwd))) roots.set(pathKey(cwd), cwd);
+  }
+
+  const ordered: string[] = [];
+  const seen = new Set<string>();
   for (const orderEntry of projectOrder ?? []) {
     const resolved = resolveOrderedRoots(orderEntry, localProjects);
     for (const cwd of resolved.roots) {

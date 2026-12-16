@@ -90,6 +90,76 @@ test("ordered local projects supplement legacy saved workspace roots", () => {
   );
 });
 
+test("Desktop without saved roots lists only ordered project IDs and their roots", () => {
+  assert.deepEqual(
+    parseDesktopProjects({
+      "local-projects": {
+        second: { rootPaths: ["D:\\Second", "d:\\first\\"] },
+        first: { rootPaths: ["D:\\First", "D:\\Shared"] },
+        removed: { rootPaths: ["D:\\Old\\First"] },
+        stale: { rootPaths: ["D:\\Stale"] },
+        incomplete: {},
+      },
+      "project-order": ["first", "D:\\NotSaved", "second", "first"],
+    }),
+    [
+      { cwd: "D:\\First", name: "First" },
+      { cwd: "D:\\Shared", name: "Shared" },
+      { cwd: "D:\\Second", name: "Second" },
+    ],
+  );
+});
+
+test("an empty Desktop order takes precedence over stale projects and the backup", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "codex-ilink-desktop-projects-"));
+  t.after(() => rmSync(directory, { force: true, recursive: true }));
+  const primaryPath = join(directory, ".codex-global-state.json");
+  writeFileSync(
+    primaryPath,
+    JSON.stringify({
+      "local-projects": { removed: { rootPaths: ["D:\\Removed"] } },
+      "project-order": [],
+    }),
+  );
+  writeFileSync(
+    `${primaryPath}.bak`,
+    JSON.stringify({ "electron-saved-workspace-roots": ["D:\\Removed"] }),
+  );
+  assert.deepEqual(readDesktopProjects(primaryPath), []);
+});
+
+test("a missing or malformed Desktop catalog still fails validation", () => {
+  const local = { current: { rootPaths: ["D:\\Current"] } };
+  const modern = { "local-projects": local, "project-order": ["current"] };
+  for (const invalid of [
+    {},
+    { "local-projects": local },
+    { "project-order": [] },
+    { ...modern, "electron-saved-workspace-roots": null },
+    { ...modern, "project-order": "current" },
+    { ...modern, "local-projects": [] },
+    { ...modern, "project-order": ["missing"] },
+    { ...modern, "local-projects": { current: {} } },
+    { ...modern, "local-projects": { current: { rootPaths: ["relative"] } } },
+  ]) {
+    assert.throws(
+      () => parseDesktopProjects(invalid),
+      /E_DESKTOP_PROJECT_STATE_INVALID/u,
+    );
+  }
+});
+
+test("ordered project roots still reject ambiguous names", () => {
+  assert.throws(
+    () =>
+      parseDesktopProjects({
+        "local-projects": { current: { rootPaths: ["D:\\Current", "C:\\current"] } },
+        "project-order": ["current"],
+      }),
+    /E_DESKTOP_PROJECT_NAME_COLLISION/u,
+  );
+});
+
 test("Desktop project loading falls back to the fixed backup and ignores stale temp files", () => {
   const directory = mkdtempSync(join(tmpdir(), "codex-ilink-desktop-projects-"));
   const primaryPath = join(directory, ".codex-global-state.json");

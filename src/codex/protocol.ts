@@ -50,6 +50,7 @@ export type ModelSummary = JsonObject & {
 export type ModelListResult = JsonObject & {
   data: ModelSummary[];
   nextCursor: string | null;
+  refreshFailed?: boolean;
 };
 
 export type CodexThread = JsonObject & { id: string };

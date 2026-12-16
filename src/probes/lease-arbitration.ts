@@ -1,16 +1,11 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-  existsSync,
-  mkdtempSync,
-  readdirSync,
-  rmSync,
-  statSync,
-} from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { SqliteTurnLeaseStore } from "../coordination/turn-lease.ts";
+import { findDesktopCodexExecutable } from "../windows/desktop-codex.ts";
 import { AppServerClient } from "./app-server-client.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -22,7 +17,7 @@ const desktopPrompt =
 
 async function main(): Promise<void> {
   const cwd = resolve(".");
-  const codexExecutable = findCodexExecutable();
+  const codexExecutable = findDesktopCodexExecutable();
   const hookScript = resolve(
     "plugins/codex-ilink-probe/scripts/turn-lifecycle-hook.mjs",
   ).replaceAll("\\", "/");
@@ -280,22 +275,6 @@ function sanitizedEnvironment(
     delete environment.CODEX_ILINK_BRIDGE;
   }
   return environment;
-}
-
-function findCodexExecutable(): string {
-  const configured = process.env.CODEX_ILINK_CODEX_EXE;
-  if (configured) return configured;
-  const localAppData = process.env.LOCALAPPDATA;
-  if (!localAppData) throw new Error("LOCALAPPDATA is not set");
-  const binRoot = join(localAppData, "OpenAI", "Codex", "bin");
-  const candidates = readdirSync(binRoot, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => join(binRoot, entry.name, "codex.exe"))
-    .filter(existsSync)
-    .sort((left, right) => statSync(right).mtimeMs - statSync(left).mtimeMs);
-  const [executable] = candidates;
-  if (!executable) throw new Error("Desktop codex.exe was not found");
-  return executable;
 }
 
 function parseJsonLines(value: string): JsonObject[] {

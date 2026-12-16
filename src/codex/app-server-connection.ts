@@ -11,11 +11,14 @@ import type {
 
 type PendingRequest = {
   method: string;
+  modelRefreshFailed?: boolean;
   outcomeUnknownOnTimeoutOrEof: boolean;
   reject: (error: Error) => void;
   resolve: (result: JsonObject) => void;
   timeout: NodeJS.Timeout;
 };
+
+const MODEL_REFRESH_FAILURE = Buffer.from("failed to refresh available models");
 
 export type AppServerConnectionOptions = {
   bridgeInstanceId: string;
@@ -45,9 +48,21 @@ export class AppServerConnection {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
-    // App Server diagnostics are not protocol data. Drain them without
-    // retaining possible secrets or allowing the pipe to stall the process.
-    this.#child.stderr.resume();
+    // Codex can return a successful model/list containing its bundled fallback.
+    // Only count bytes matching the diagnostic, never retain or forward stderr.
+    let matched = 0;
+    this.#child.stderr.on("data", (chunk: Buffer) => {
+      for (const byte of chunk) {
+        matched = byte === MODEL_REFRESH_FAILURE[matched]
+          ? matched + 1
+          : byte === MODEL_REFRESH_FAILURE[0] ? 1 : 0;
+        if (matched !== MODEL_REFRESH_FAILURE.length) continue;
+        matched = 0;
+        for (const request of this.#pending.values()) {
+          if (request.method === "model/list") request.modelRefreshFailed = true;
+        }
+      }
+    });
 
     const lines = readline.createInterface({ input: this.#child.stdout });
     lines.on("line", (line) => this.#handleLine(line));
@@ -207,7 +222,11 @@ export class AppServerConnection {
       pending.reject(new Error("app-server response did not contain a result"));
       return;
     }
-    pending.resolve(message.result as JsonObject);
+    pending.resolve(
+      pending.modelRefreshFailed
+        ? { ...message.result, refreshFailed: true }
+        : message.result as JsonObject,
+    );
   }
 
   #notify(message: JsonObject): void {

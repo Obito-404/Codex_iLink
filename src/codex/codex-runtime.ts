@@ -206,7 +206,12 @@ export class CodexRuntime {
   async listModels(input: { cursor?: string | null } = {}): Promise<ModelListResult> {
     const params: JsonObject = {};
     if (input.cursor !== undefined) params.cursor = input.cursor;
-    return (await this.#requestSafely("model/list", params)) as ModelListResult;
+    const read = () => this.#requestSafely("model/list", params) as Promise<ModelListResult>;
+    const page = await read();
+    // Both legacy and current runtimes retry their native refresh on a new
+    // listing. Never replay a cursor against a potentially different catalog.
+    if (!page.refreshFailed || input.cursor != null) return page;
+    return read().catch(() => page);
   }
 
   async classifyControlIntent(input: {

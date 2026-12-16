@@ -82,6 +82,7 @@ if (recordStartIndex !== -1) {
 }
 
 let initializeCount = 0;
+let modelLists = 0;
 let nextControlRouterThreadId = 1;
 let controlRouterTurnCount = 0;
 let experimentalApi = false;
@@ -232,7 +233,21 @@ lines.on("line", (line) => {
       rejectUnexpectedParams(message);
       return;
     }
+    modelLists++;
+    if (
+      process.argv.includes("--model-refresh-fails") ||
+      (process.argv.includes("--model-refresh-fails-once") && modelLists === 1)
+    ) {
+      // The native server serves its bundled list as a successful RPC.
+      process.stderr.write("private data: failed to refresh avail");
+      setTimeout(() => {
+        process.stderr.write("able models: request timed out\n");
+        setTimeout(() => respond(message.id, { data: [], nextCursor: null, modelLists }), 10);
+      }, 10);
+      return;
+    }
     respond(message.id, {
+      modelLists,
       data: [
         {
           defaultReasoningEffort: "medium",

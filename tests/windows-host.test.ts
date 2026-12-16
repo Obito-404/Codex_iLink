@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createConnection } from "node:net";
 import test from "node:test";
 
@@ -317,7 +317,44 @@ test("helper exit restores the OS request even when its exit code is nonzero", a
   await command(false);
 });
 
-test("Desktop codex discovery chooses the newest installed runtime", (t) => {
+test("Desktop runtime beats extracted copies and the package is found without Desktop environment", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codex-ilink-host-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const installed = join(root, "Codex 应用");
+  const packaged = join(installed, "app", "resources", "codex.exe");
+  const running = join(root, "running", "codex.exe");
+  const legacy = join(root, "OpenAI", "Codex", "bin", "legacy", "codex.exe");
+  for (const file of [packaged, running, legacy]) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, "fixture");
+  }
+  const environment = { LOCALAPPDATA: root };
+  const fromDesktop = { ...environment, CODEX_APP_RUNTIME_CLI_PATH: running };
+  const unexpected = () => assert.fail("package lookup was unnecessary");
+  assert.equal(findDesktopCodexExecutable(fromDesktop, unexpected), running);
+  assert.deepEqual(desktopCodexAppServerCommand(fromDesktop), [running, "app-server"]);
+  assert.equal(
+    findDesktopCodexExecutable({ ...fromDesktop, CODEX_ILINK_CODEX_EXE: legacy }, unexpected),
+    legacy,
+  );
+  assert.throws(
+    () => findDesktopCodexExecutable({
+      ...fromDesktop, CODEX_ILINK_CODEX_EXE: join(root, "missing.exe"),
+    }, unexpected),
+    /E_DESKTOP_CODEX_NOT_FOUND/u,
+  );
+  assert.equal(findDesktopCodexExecutable(environment, () => installed), packaged);
+  for (const invalid of ["codex.exe", join(root, "missing", "codex.exe"), root]) {
+    assert.equal(findDesktopCodexExecutable({
+      ...environment,
+      CODEX_APP_RUNTIME_CLI_PATH: invalid,
+    }, () => installed), packaged);
+  }
+  assert.equal(findDesktopCodexExecutable(environment, () => join(root, "removed")), legacy);
+  assert.equal(findDesktopCodexExecutable(environment, () => undefined), legacy);
+});
+
+test("Desktop codex discovery chooses the newest extracted runtime as a fallback", (t) => {
   const localAppData = mkdtempSync(join(tmpdir(), "codex-ilink-host-"));
   t.after(() => rmSync(localAppData, { force: true, recursive: true }));
   const olderDirectory = join(localAppData, "OpenAI", "Codex", "bin", "older");

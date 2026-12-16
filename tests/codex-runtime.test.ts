@@ -214,6 +214,8 @@ test("model catalog and session model settings use native App Server methods", a
 
   try {
     const listed = await runtime.listModels();
+    assert.equal(listed.modelLists, 1);
+    assert.equal(listed.refreshFailed, undefined);
     assert.deepEqual(listed.data, [
       {
         defaultReasoningEffort: "medium",
@@ -236,6 +238,36 @@ test("model catalog and session model settings use native App Server methods", a
 
     assert.equal(updated.model, "gpt-5.6-sol");
     assert.equal(updated.reasoningEffort, "xhigh");
+  } finally {
+    runtime.close();
+  }
+});
+
+test("a bundled model fallback triggers one native refresh and prefers the fresh result", async () => {
+  const runtime = await CodexRuntime.create({
+    bridgeInstanceId: "bridge-legacy-models",
+    command: [process.execPath, fakeRuntime, "--model-refresh-fails-once"],
+  });
+  try {
+    const page = await runtime.listModels();
+    assert.equal(page.modelLists, 2);
+    assert.equal(page.refreshFailed, undefined);
+    assert.equal(page.data[0]?.model, "gpt-5.6-sol");
+    assert.equal((await runtime.listModels()).modelLists, 3);
+  } finally {
+    runtime.close();
+  }
+});
+
+test("a persistent model refresh failure is marked after one retry without exposing stderr", async () => {
+  const runtime = await CodexRuntime.create({
+    bridgeInstanceId: "bridge-offline-models",
+    command: [process.execPath, fakeRuntime, "--model-refresh-fails"],
+  });
+  try {
+    assert.deepEqual(await runtime.listModels(), {
+      data: [], modelLists: 2, nextCursor: null, refreshFailed: true,
+    });
   } finally {
     runtime.close();
   }

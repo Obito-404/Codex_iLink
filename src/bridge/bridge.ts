@@ -123,18 +123,9 @@ export type CodexTurnStarter = {
   compactThread?(threadId: string): Promise<Record<string, unknown>>;
   ensureThread?(threadId: string): Promise<void>;
   listModels?(input?: { cursor?: string | null }): Promise<{
-    data: Array<{
-      defaultReasoningEffort: string;
-      displayName: string;
-      hidden: boolean;
-      id: string;
-      model: string;
-      supportedReasoningEfforts: Array<{
-        description: string;
-        reasoningEffort: string;
-      }>;
-    }>;
+    data: ModelCatalogEntry[];
     nextCursor: string | null;
+    refreshFailed?: boolean;
   }>;
   listThreads?(input: {
     archived: boolean;
@@ -201,6 +192,7 @@ type ModelCatalogEntry = {
 };
 
 const MAX_REMEMBERED_CODEX_FAILURES = 256;
+const MODEL_REFRESH_WARNING = "模型刷新失败，以下选项可能已过期。请稍后再发 model。";
 const BATCH_APPROVAL_CONFIRMATION_MS = 2 * 60 * 1_000;
 const DEFAULT_SLOW_TURN_NOTICE_AFTER_MS = 2 * 60 * 1_000;
 const TYPING_KEEPALIVE_INTERVAL_MS = 5_000;
@@ -243,6 +235,8 @@ export class BridgeEngine {
     }
   >();
   readonly #typingTurns = new Set<string>();
+  #modelMenu: { threadId: string; models: string[] } | undefined;
+  #effortMenu: { threadId: string; model: string; efforts: string[] } | undefined;
   #batchApprovalConfirmation:
     | {
         approved: boolean;
@@ -1996,7 +1990,7 @@ export class BridgeEngine {
       throw new Error("model settings are not configured");
     }
     const threadId = this.#currentThreadId();
-    const [models, current] = await Promise.all([
+    const [{ models, refreshFailed }, current] = await Promise.all([
       this.#availableModels(),
       this.#resumeThreadForControl(threadId),
     ]);
@@ -2004,10 +1998,19 @@ export class BridgeEngine {
     const currentEffort = stringField(current, "reasoningEffort");
 
     if (selection.id !== undefined || selection.index !== undefined) {
-      const selected =
-        selection.id !== undefined
-          ? findModelByReference(models, selection.id)
-          : models[(selection.index as number) - 1];
+      // Revalidate the model the user saw, even if a refresh moved its row.
+      let selected: ModelCatalogEntry | undefined;
+      if (selection.id !== undefined) {
+        selected = findModelByReference(models, selection.id);
+      } else if (selection.index !== undefined) {
+        const index = selection.index - 1;
+        if (this.#modelMenu?.threadId === threadId) {
+          const displayed = this.#modelMenu.models[index];
+          selected = models.find((model) => model.model === displayed);
+        } else {
+          selected = models[index];
+        }
+      }
       if (!selected) {
         throw new ControlCommandRejected(
           "模型不可用，请发送 model 查看当前可选模型。",
@@ -2032,16 +2035,20 @@ export class BridgeEngine {
       ].join("\n");
     }
 
-    const activeIndex = models.findIndex(
+    this.#modelMenu = { threadId, models: models.map((model) => model.model) };
+    const activeModel = models.find(
       (model) => model.model === currentModel || model.id === currentModel,
     );
-    const activeModel = activeIndex >= 0 ? models[activeIndex] : undefined;
+    const name = activeModel ? formatModel(activeModel)
+      : currentModel ? compactModelName(currentModel, "-") : "未知";
     return [
-      `模型：${activeModel ? formatModel(activeModel) : currentModel ? compactModelName(currentModel, "-") : "未知"}`,
+      `模型：${name}${currentModel && !activeModel ? "（当前会话使用，未列入可选模型）" : ""}`,
+      ...(refreshFailed ? [MODEL_REFRESH_WARNING] : []),
+      ...(models.length === 0 ? ["暂无可选模型。"] : []),
       ...models.map(
         (model, index) => `${String(index + 1)}. ${formatModel(model)}`,
       ),
-      "回复 model<n> 切换。",
+      ...(models.length ? ["回复 model<n> 切换。"] : []),
     ].join("\n");
   }
 
@@ -2057,7 +2064,7 @@ export class BridgeEngine {
       throw new Error("model settings are not configured");
     }
     const threadId = this.#currentThreadId();
-    const [models, current] = await Promise.all([
+    const [{ models, refreshFailed }, current] = await Promise.all([
       this.#availableModels(),
       this.#resumeThreadForControl(threadId),
     ]);
@@ -2068,18 +2075,24 @@ export class BridgeEngine {
     );
     if (!model) {
       throw new ControlCommandRejected(
-        "当前模型不在可选目录中，无法切换推理强度。",
+        "当前模型不在可选目录中，无法切换推理强度。请发送 model 查看可选模型。",
       );
     }
     const options = model.supportedReasoningEfforts;
 
     if (selection.effort !== undefined || selection.index !== undefined) {
-      const selected =
-        selection.effort !== undefined
-          ? options.find(
-              (option) => option.reasoningEffort === selection.effort,
-            )
-          : options[(selection.index as number) - 1];
+      let effort = selection.effort;
+      if (selection.index !== undefined) {
+        const index = selection.index - 1;
+        const menu = this.#effortMenu;
+        if (menu?.threadId === threadId && menu.model !== model.model) {
+          throw new ControlCommandRejected("模型已变更，请发送 effort 重新查看强度选项。");
+        }
+        effort = menu?.threadId === threadId
+          ? menu.efforts[index]
+          : options[index]?.reasoningEffort;
+      }
+      const selected = options.find((option) => option.reasoningEffort === effort);
       if (!selected) {
         throw new ControlCommandRejected(
           `推理强度不可用，请发送 effort 查看 ${formatModel(model)} 支持的选项。`,
@@ -2094,9 +2107,15 @@ export class BridgeEngine {
       ].join("\n");
     }
 
+    this.#effortMenu = {
+      threadId,
+      model: model.model,
+      efforts: options.map((option) => option.reasoningEffort),
+    };
     return [
       `模型：${formatModel(model)}`,
       `强度：${stringField(current, "reasoningEffort") ?? "未知"}`,
+      ...(refreshFailed ? [MODEL_REFRESH_WARNING] : []),
       ...options.map(
         (option, index) => `${String(index + 1)}. ${option.reasoningEffort}`,
       ),
@@ -2104,15 +2123,20 @@ export class BridgeEngine {
     ].join("\n");
   }
 
-  async #availableModels(): Promise<ModelCatalogEntry[]> {
+  async #availableModels(): Promise<{
+    models: ModelCatalogEntry[];
+    refreshFailed: boolean;
+  }> {
     if (!this.#codex?.listModels) throw new Error("model list is not configured");
     const models: ModelCatalogEntry[] = [];
+    let refreshFailed = false;
     const seenCursors = new Set<string>();
     let cursor: string | null | undefined;
     do {
       const page = await this.#codex.listModels(
         cursor === undefined ? {} : { cursor },
       );
+      refreshFailed ||= page.refreshFailed === true;
       models.push(
         ...page.data.filter(isModelCatalogEntry).filter((model) => !model.hidden),
       );
@@ -2122,7 +2146,7 @@ export class BridgeEngine {
         seenCursors.add(cursor);
       }
     } while (cursor !== null);
-    return models;
+    return { models, refreshFailed };
   }
 
   #exitSessionReply(): string {

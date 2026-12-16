@@ -1,27 +1,21 @@
 import { randomUUID } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  statSync,
-} from "node:fs";
+import { mkdirSync } from "node:fs";
 import {
   createConnection,
   createServer,
   type Server,
   type Socket,
 } from "node:net";
-import { join, resolve } from "node:path";
 
 import { SqliteState } from "../bridge/sqlite-state.ts";
 import { CodexRuntime } from "../codex/codex-runtime.ts";
-import type { AppServerCommand } from "../codex/protocol.ts";
 import { SqliteTurnLeaseStore } from "../coordination/turn-lease.ts";
 import { BridgeDaemon } from "../daemon/bridge-daemon.ts";
 import { HookReceiver } from "../hooks/hook-receiver.ts";
 import { ILinkClient } from "../ilink/ilink-client.ts";
 import { ILinkError, type ILinkSession } from "../ilink/protocol.ts";
 import { InboundMediaStore } from "../media/inbound-media.ts";
+import { desktopCodexAppServerCommand } from "./desktop-codex.ts";
 import { unprotectForCurrentUser } from "./dpapi.ts";
 import {
   desktopGlobalStatePath,
@@ -34,6 +28,11 @@ import {
 } from "./power-request.ts";
 import { getPresence, getPresenceObservation } from "./presence.ts";
 import { runtimePaths, userPipePath } from "./runtime-paths.ts";
+
+export {
+  desktopCodexAppServerCommand,
+  findDesktopCodexExecutable,
+} from "./desktop-codex.ts";
 
 const CONTROL_REQUEST_LIMIT_BYTES = 4 * 1024;
 const DEFAULT_POLL_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as const;
@@ -240,42 +239,6 @@ export function requestHostControl(
     socket.once("error", (error) => finish(error));
     socket.once("end", () => finish(new Error("E_HOST_CONTROL_EOF")));
   });
-}
-
-export function findDesktopCodexExecutable(
-  environment: NodeJS.ProcessEnv = process.env,
-): string {
-  const configured = environment.CODEX_ILINK_CODEX_EXE?.trim();
-  if (configured) {
-    const executable = resolve(configured);
-    if (!isFile(executable)) {
-      throw new Error("E_DESKTOP_CODEX_NOT_FOUND");
-    }
-    return executable;
-  }
-
-  const localAppData = environment.LOCALAPPDATA;
-  if (!localAppData) throw new Error("E_LOCALAPPDATA_REQUIRED");
-  const binRoot = join(localAppData, "OpenAI", "Codex", "bin");
-  let candidates: string[];
-  try {
-    candidates = readdirSync(binRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => join(binRoot, entry.name, "codex.exe"))
-      .filter(isFile)
-      .sort((left, right) => statSync(right).mtimeMs - statSync(left).mtimeMs);
-  } catch (error) {
-    throw new Error("E_DESKTOP_CODEX_NOT_FOUND", { cause: error });
-  }
-  const executable = candidates[0];
-  if (!executable) throw new Error("E_DESKTOP_CODEX_NOT_FOUND");
-  return executable;
-}
-
-export function desktopCodexAppServerCommand(
-  environment: NodeJS.ProcessEnv = process.env,
-): AppServerCommand {
-  return [findDesktopCodexExecutable(environment), "app-server"];
 }
 
 export type SerialPollingLoopOptions = {
@@ -631,13 +594,4 @@ function abortableDelay(delayMs: number, signal: AbortSignal): Promise<void> {
 
 function safeErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function isFile(path: string): boolean {
-  if (!existsSync(path)) return false;
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
 }

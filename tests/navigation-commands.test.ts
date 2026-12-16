@@ -1135,6 +1135,56 @@ test("model and effort commands update only the current shared Codex session", a
   });
 });
 
+test("the model menu refreshes legacy choices without replacing the saved thread model", async () => {
+  await withNavigationBridge(async ({ bridge, codex, sent }) => {
+    codex.resumes.set("wechat-main", {
+      model: "gpt-5.6-sol", reasoningEffort: "medium", thread: { id: "wechat-main" },
+    });
+    codex.modelRefreshFailed = true;
+    await ingest(bridge, 801, "model");
+    assert.match(sent[0]!.text, /模型刷新失败/u);
+    assert.match(sent[0]!.text, /1\. 5\.6-Sol/u);
+
+    const old = codex.models[0]!;
+    codex.modelRefreshFailed = false;
+    codex.models = [
+      { ...old, model: "gpt-6.3-astra", id: "gpt-6.3-astra", displayName: "GPT-6.3-Astra" },
+      { ...old, hidden: true },
+    ];
+    await ingest(bridge, 802, "model");
+    assert.equal(sent[1]!.text, [
+      "模型：5.6-Sol（当前会话使用，未列入可选模型）",
+      "1. 6.3-Astra",
+      "回复 model<n> 切换。",
+    ].join("\n"));
+    assert.equal(codex.modelSettingSelections.length, 0);
+    await ingest(bridge, 803, "model1");
+    assert.equal(codex.modelSettingSelections[0]?.model, "gpt-6.3-astra");
+  });
+});
+
+test("numbered choices follow the displayed model and effort, not a refreshed row number", async () => {
+  await withNavigationBridge(async ({ bridge, codex, sent }) => {
+    await ingest(bridge, 811, "model");
+    codex.models.reverse();
+    await ingest(bridge, 812, "model2");
+    assert.equal(codex.modelSettingSelections[0]?.model, "gpt-5.6-terra");
+    await ingest(bridge, 813, "effort");
+    codex.models[0]!.supportedReasoningEfforts.reverse();
+    await ingest(bridge, 814, "effort1");
+    assert.equal(codex.modelSettingSelections[1]?.effort, "low");
+
+    codex.models[0]!.hidden = true;
+    await ingest(bridge, 815, "model2");
+    assert.match(sent[4]!.text, /模型不可用/u);
+    assert.equal(codex.modelSettingSelections.length, 2);
+    await ingest(bridge, 816, "model:gpt-5.6-sol");
+    await ingest(bridge, 817, "effort1");
+    assert.match(sent[6]!.text, /模型已变更/u);
+    assert.equal(codex.modelSettingSelections.length, 3);
+  });
+});
+
 test("ambiguous control-like text uses the isolated classifier fallback", async () => {
   await withNavigationBridge(async ({ bridge, codex, sent }) => {
     codex.controlClassification = { kind: "help" };
@@ -1405,6 +1455,7 @@ class FakeNavigationCodex implements CodexTurnStarter {
   nextStartedThreadId = "thread-new";
   controlClassification: unknown = null;
   classifiedTexts: string[] = [];
+  modelRefreshFailed = false;
   models = [
     {
       defaultReasoningEffort: "medium",
@@ -1495,7 +1546,7 @@ class FakeNavigationCodex implements CodexTurnStarter {
   }
 
   async listModels() {
-    return { data: this.models, nextCursor: null };
+    return { data: this.models, nextCursor: null, refreshFailed: this.modelRefreshFailed };
   }
 
   async classifyControlIntent(input: { cwd: string; text: string }) {

@@ -273,7 +273,7 @@ flowchart LR
 - PowerShell 安装器默认只取最新稳定 Release，并在落盘前强制校验 SHA-256 与 Authenticode；预览安装必须显式传入 `-Channel preview -Version <完整预发布版本>`，校验 SHA-256，并对无效签名给出明确警告。
 - 本地插件通过个人 Marketplace 安装。
 - 安装流程注册当前用户登录启动任务，完成二维码绑定，并明确输出 Hooks 人工审核步骤；未完成信任时不得把安装状态描述为 Hooks 已可用。
-- `ilink doctor` 检查 Guard 是否已安装并启用，但只把 Hooks 信任显示为需要人工确认的信息项；在没有公开查询接口时不得猜测或伪造已信任状态。
+- `ilink doctor` 检查 Guard 是否已安装并启用。`ilink status` 和 `ilink doctor` 通过 Bridge 使用的 App Server 的 `hooks/list` 核对当前目录的五项插件 Hook。插件来源、事件、命令、启用和可信状态必须全部匹配。接口不可用时提示人工核验，始终由用户决定信任。
 - Bridge、插件和状态都属于当前 Windows 用户。
 - 卸载移除启动任务和插件；用户选择保留或删除本地状态与凭证。
 

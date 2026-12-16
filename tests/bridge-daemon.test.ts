@@ -35,6 +35,75 @@ const turnLifecycleHook = resolve(
   "plugins/codex-ilink-probe/scripts/turn-lifecycle-hook.mjs",
 );
 
+test("a transient reply failure never strands the rest of a committed batch or reorders it after restart", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "ilink-batch-"));
+  const db = join(directory, "state.sqlite");
+  const state = new SqliteState(db);
+  const leases = new SqliteTurnLeaseStore(db);
+  state.setMainThreadId("main");
+  state.bindController({ accountId: session.botId, boundAtMs: 1, userId: session.controllerUserId });
+  const delivered: string[] = [];
+  const ids: string[] = [];
+  const batches = [[9, 10], [], [9, 10, 11]];
+  let now = 1_000;
+  const createDaemon = () => new BridgeDaemon({
+    bridgeInstanceId: randomUUID(),
+    codex: {
+      close() {}, onEvent() { return () => undefined; },
+      async readThread() { return { thread: { turns: [] } }; },
+      async resumeThread(id) { return { thread: { id } }; },
+      async setThreadName() { return {}; },
+      async startThread() { assert.fail("unexpected thread"); },
+      async startTurn() { assert.fail("help is a local command"); },
+    },
+    hookReceiver: { async close() {}, async drainSpool() { return 0; }, async start() {} },
+    ilink: {
+      async getUpdates({ cursor }) {
+        const batch = batches.shift() ?? [];
+        if (!batch.length) return { cursor, kind: "timeout" as const };
+        return {
+          cursor: "after-" + batch.at(-1), kind: "updates" as const,
+          messages: batch.map((id) => ({
+            message_id: id, context_token: "ctx-" + id,
+            from_user_id: session.controllerUserId,
+            item_list: [{ type: 1, text_item: { text: "help" } }],
+          })),
+        };
+      },
+      async sendText({ clientId, contextToken }) {
+        ids.push(clientId);
+        if (ids.length <= 4) throw new Error("temporary transport failure");
+        delivered.push(contextToken);
+        return { accepted: true as const, clientId };
+      },
+    },
+    inboxDirectory: join(directory, "Inbox"), leases, state, session,
+    newId: randomUUID, now: () => now,
+  });
+  let daemon = createDaemon();
+  t.after(async () => {
+    await daemon.stop();
+    leases.close();
+    state.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  await daemon.start();
+  await daemon.pollOnce();
+  assert.equal(state.listInboundMessages().filter((row) => row.body !== null).length, 0);
+  assert.equal(state.listPendingOutbox().length, 2);
+  now += 31_000;
+  await daemon.pollOnce();
+  assert.equal(state.getILinkState(session.botId)?.cursor, "after-10");
+  assert.deepEqual(delivered, ["ctx-9", "ctx-10"]);
+  assert.equal(ids[0], ids[1]);
+  assert.equal(state.listInboundMessages().filter((row) => row.body !== null).length, 0);
+  await daemon.pollOnce();
+  await daemon.stop();
+  daemon = createDaemon();
+  await daemon.start();
+  assert.deepEqual(delivered, ["ctx-9", "ctx-10", "ctx-11"]);
+});
+
 test("daemon creates one persistent main thread and polls iLink", async () => {
   const directory = mkdtempSync(join(tmpdir(), "codex-ilink-daemon-"));
   const databasePath = join(directory, "state.sqlite");
@@ -3532,10 +3601,11 @@ test("a Desktop approval without a WeChat reply context falls back to Desktop", 
     assert.deepEqual(state.listPendingOutbox(), []);
     assert.equal(sent.length, 0);
 
-    await assert.rejects(
-      daemon.pollOnce(),
-      /reply transport failed after accepting inbound/u,
-    );
+    const result = await daemon.pollOnce();
+    assert.equal(result.accepted, 1);
+    assert.equal(state.listPendingOutbox().length, 1);
+    assert.equal(sent.length, 3);
+    assert.equal(new Set(sent.map(({ clientId }) => clientId)).size, 1);
     assert.ok(sent[0]?.text.includes("s<n>"));
     assert.equal(sent[0]?.contextToken, "ctx-first-controller");
     await daemon.stop();

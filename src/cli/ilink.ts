@@ -50,6 +50,7 @@ import {
   inspectWindowsStartupTask,
 } from "../windows/startup-task.ts";
 import { runLoginFlow } from "./login-flow.ts";
+import { inspectGuardHooks } from "./guard-status.ts";
 
 const START_TIMEOUT_MS = 60_000;
 const STOP_TIMEOUT_MS = 45_000;
@@ -288,6 +289,7 @@ export type DoctorCheck = {
 };
 
 export type DoctorDependencies = {
+  inspectGuardHooks?: typeof inspectGuardHooks;
   currentHostStatus?: typeof currentHostStatus;
   findCodexExecutable?: typeof findDesktopCodexExecutable;
   inspectStartupTask?: typeof inspectWindowsStartupTask;
@@ -367,8 +369,7 @@ export async function collectDoctorChecks(
   }
 
   checks.push({
-    detail: "需在 Codex Desktop 的 Hooks 页面人工审核；ilink 不自动读取或写入信任状态",
-    level: "info",
+    ...await (dependencies.inspectGuardHooks ?? inspectGuardHooks)(codexExecutable, environment),
     name: "Hooks 信任",
   });
 
@@ -817,6 +818,14 @@ async function statusCommand(io: CliIo): Promise<number> {
   const status = await currentHostStatus();
   const lastBlock = lastDesktopBlock(runtimePaths().logDirectory);
   if (lastBlock) io.log(lastBlock);
+  let executable: string | undefined;
+  try {
+    executable = findDesktopCodexExecutable();
+  } catch {
+    // A missing Codex installation should not hide Bridge or login status.
+  }
+  const hooks = await inspectGuardHooks(executable, process.env);
+  io.log(`Hooks 信任（当前目录）：${hooks.detail}`);
   if (!status) {
     io.log("Bridge 未运行。");
     return 1;

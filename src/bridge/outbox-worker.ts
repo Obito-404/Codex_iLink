@@ -20,6 +20,7 @@ export type OutboxWorkerOptions = {
   maxAttempts?: number;
   now: () => number;
   outboundDirectory?: string;
+  onDeliveryHealth?: (healthy: boolean) => void;
   onConfirmed?: (
     item: Pick<
       OutboxItem,
@@ -38,17 +39,19 @@ export type OutboxWorkerOptions = {
 
 /** Replays durable pending sends with one stable iLink client_id. */
 export class OutboxWorker {
-  readonly #failedForRun = new Set<string>();
+  readonly #deferred = new Map<string, { nextAt: number; delay: number }>();
   readonly #ilink: ILinkSender;
   readonly #maxAttempts: number;
   readonly #now: () => number;
   readonly #outboundDirectory: string | undefined;
   readonly #onConfirmed: OutboxWorkerOptions["onConfirmed"];
+  readonly #onDeliveryHealth: OutboxWorkerOptions["onDeliveryHealth"];
   readonly #routeOnConfirmed: OutboxWorkerOptions["routeOnConfirmed"];
   readonly #session: ILinkSession;
   readonly #sleep: NonNullable<OutboxWorkerOptions["sleep"]>;
   readonly #state: SqliteState;
   #draining: Promise<OutboxDrainResult> | undefined;
+  #rescan = false;
 
   constructor(options: OutboxWorkerOptions) {
     this.#ilink = options.ilink;
@@ -56,6 +59,7 @@ export class OutboxWorker {
     this.#now = options.now;
     this.#outboundDirectory = options.outboundDirectory;
     this.#onConfirmed = options.onConfirmed;
+    this.#onDeliveryHealth = options.onDeliveryHealth;
     this.#routeOnConfirmed = options.routeOnConfirmed;
     this.#session = options.session;
     this.#sleep = options.sleep ?? abortableSleep;
@@ -74,29 +78,46 @@ export class OutboxWorker {
     return draining;
   }
 
+  /** A message may have been committed after the current snapshot was read. */
+  wake(signal?: AbortSignal): void {
+    if (this.#draining) {
+      this.#rescan = true;
+      return;
+    }
+    void this.drain(signal).catch(() => undefined);
+  }
+
   /** Allows one new bounded retry cycle after genuine controller activity. */
   resetDeferred(): number {
-    const count = this.#failedForRun.size;
-    this.#failedForRun.clear();
+    const count = this.#deferred.size;
+    this.#deferred.clear();
     return count;
   }
 
   async #drain(signal?: AbortSignal): Promise<OutboxDrainResult> {
     const result: OutboxDrainResult = { confirmed: 0, deferred: 0, failed: 0 };
-    const blockedFinalReplies = new Set<string>();
+    do {
+      this.#rescan = false;
+      await this.#sendSnapshot(result, signal);
+    } while (this.#rescan && !signal?.aborted);
+    return result;
+  }
+
+  async #sendSnapshot(result: OutboxDrainResult, signal?: AbortSignal): Promise<void> {
+    const blockedGroups = new Set<string>();
     for (const item of this.#state.listPendingOutbox()) {
       if (signal?.aborted) throw signal.reason;
-      const finalReply = finalReplyGroup(item.clientId);
+      const group = orderedDeliveryGroup(item.clientId);
       const contextToken =
         item.contextToken ||
         this.#state.getILinkState(this.#session.botId)?.contextToken;
       if (
         item.body === null ||
         !contextToken ||
-        this.#failedForRun.has(item.clientId) ||
-        (finalReply !== null && blockedFinalReplies.has(finalReply))
+        (this.#deferred.get(item.clientId)?.nextAt ?? 0) > this.#now() ||
+        (group !== null && blockedGroups.has(group))
       ) {
-        if (finalReply !== null) blockedFinalReplies.add(finalReply);
+        if (group !== null) blockedGroups.add(group);
         result.deferred += 1;
         continue;
       }
@@ -104,7 +125,12 @@ export class OutboxWorker {
       let confirmed = false;
       for (let attempt = 1; attempt <= this.#maxAttempts; attempt += 1) {
         try {
-          const current = this.#state.getOutbox(item.clientId) ?? item;
+          const current = this.#state.getOutbox(item.clientId);
+          if (!current || current.status === "confirmed") {
+            this.#deferred.delete(item.clientId);
+            confirmed = true;
+            break;
+          }
           const dispatched = await dispatchOutboxItem({
             contextToken,
             ilink: this.#ilink,
@@ -120,6 +146,7 @@ export class OutboxWorker {
           const route =
             this.#routeOnConfirmed?.(dispatched, confirmedAtMs) ?? undefined;
           this.#state.confirmOutbox(item.clientId, confirmedAtMs, route);
+          this.#deferred.delete(item.clientId);
           try {
             this.#onConfirmed?.(dispatched, confirmedAtMs);
           } catch {
@@ -139,17 +166,24 @@ export class OutboxWorker {
           }
         }
       }
+      this.#onDeliveryHealth?.(confirmed);
       if (!confirmed) {
-        this.#failedForRun.add(item.clientId);
-        if (finalReply !== null) blockedFinalReplies.add(finalReply);
+        const previous = this.#deferred.get(item.clientId);
+        const delay = previous ? Math.min(previous.delay * 2, 15 * 60_000) : 30_000;
+        this.#deferred.set(item.clientId, { delay, nextAt: this.#now() + delay });
+        if (group !== null) blockedGroups.add(group);
         result.failed += 1;
       }
     }
-    return result;
   }
 }
 
-function finalReplyGroup(clientId: string): string | null {
+function orderedDeliveryGroup(clientId: string): string | null {
+  // One controller. Preserve command order across retry cycles without
+  // delaying independent task results and notifications.
+  if (clientId.startsWith("codex-ilink:inbound:") && clientId.endsWith(":reply")) {
+    return "inbound";
+  }
   const bridge = /^(codex-ilink:[^:]+:final)(?::part:(\d+))?$/u.exec(clientId);
   const baseClientId = bridge?.[1];
   const part = bridge?.[2];

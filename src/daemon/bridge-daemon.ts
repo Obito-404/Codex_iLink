@@ -200,6 +200,7 @@ export class BridgeDaemon {
       inboxDirectory: this.#options.inboxDirectory,
       leases: this.#options.leases,
       mainThreadId,
+      wakeOutbox: () => this.#outbox?.wake(),
       newId: this.#options.newId,
       ...(this.#options.newThreadPermissions
         ? { newThreadPermissions: this.#options.newThreadPermissions }
@@ -221,6 +222,7 @@ export class BridgeDaemon {
     });
     this.#outbox = new OutboxWorker({
       ilink: this.#options.ilink,
+      onDeliveryHealth: (healthy) => this.#bridge?.recordDeliveryHealth(healthy),
       now: this.#options.now,
       outboundDirectory,
       routeOnConfirmed: (item, confirmedAtMs) => {
@@ -308,9 +310,13 @@ export class BridgeDaemon {
     // A Desktop prompt can arrive while the iLink long-poll is waiting. Drain
     // it before processing the returned batch so s<n> cannot race that prompt.
     await this.#options.hookReceiver.drainSpool();
-    if (updates.kind === "timeout") return { accepted: 0, sent: 0 };
+    if (updates.kind === "timeout") {
+      const sent = await this.#bridge.drainInbox();
+      if (sent) await this.#outbox?.drain(signal);
+      return { accepted: 0, sent };
+    }
     try {
-      return await this.#bridge.ingestBatch({
+      const result = await this.#bridge.ingestBatch({
         beforeAcceptedMessage: async () => {
           await this.#options.hookReceiver.drainSpool();
         },
@@ -318,9 +324,11 @@ export class BridgeDaemon {
         messages: updates.messages,
         onAccepted: async () => {
           this.#outbox?.resetDeferred();
-          await this.#outbox?.drain(signal);
+          this.#outbox?.wake(signal);
         },
       });
+      await this.#outbox?.drain(signal);
+      return result;
     } finally {
       await this.#syncActiveTaskCount();
     }

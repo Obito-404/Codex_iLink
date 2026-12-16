@@ -35,7 +35,7 @@ Codex 要求非托管命令 Hook 按当前定义的 hash 由用户审核。`ilin
 3. 找到内部 ID 为 `codex-ilink-probe`、显示名为 `Codex iLink Guard` 的插件。
 4. 检查 Hook 来源和命令后，信任该插件需要的 Hooks。
 
-Guard 获得信任后才会捕获 Desktop 生命周期事件。`ilink doctor` 能检查 Guard 是否已经安装并启用，但 Codex 没有提供公开的持久信任状态查询接口，因此这一步仍需人工确认。
+Guard 获得信任后才会捕获 Desktop 生命周期事件。在项目目录运行 `ilink status` 或 `ilink doctor`，iLink 会通过 Codex 的 `hooks/list` 只读检查当前目录下 5 条 Hook 的启用和信任状态。如果显示定义变化、缺失或无法核实，请到 Desktop 的 Hooks 页面逐项检查。确认之前避免从微信和桌面同时操作同一个任务。
 
 不要在普通安装或日常启动中使用 `--dangerously-bypass-hook-trust`。该参数只绕过当前一次 Codex 调用，不会持久化信任；生产安装和运行流程不使用它。
 
@@ -180,6 +180,8 @@ ilink status
 Guard 只在本机 `%LOCALAPPDATA%\Codex_iLink\logs\guard-last-block.json` 覆盖保存最近一次桌面拦截的时间和原因代码。该记录不含消息、路径或会话标识。`ilink status` 仅展示最近 24 小时的记录。时间不符或没有记录时，不能据此认定消息被 Guard 拦截。详见[共享回合流程图](./adr/0011-shared-turns-require-an-atomic-lease.md)。
 
 ### 微信消息无法进入 Codex
+
+普通消息和待发送的回复分别保存在本机。回复发送失败时，Bridge 会以原来的消息编号重试，后续输入仍按接收顺序处理。连续 3 次投递失败后，下一轮等待时间从 30 秒起逐次翻倍，最长 15 分钟。收到新的有效微信输入也会唤醒投递。微信登录失效时需先重新登录。对已经交给 Codex 但结果未知的任务，Bridge 不会自动重复提交。
 
 先执行 `ilink doctor`，确认 `Codex iLink Guard` 显示为“已安装并启用”。刷新或重启 Codex Desktop，并在 Hooks 信任页面确认内部 ID `codex-ilink-probe` 已人工允许。`doctor` 无法读取或代替这项人工信任。
 

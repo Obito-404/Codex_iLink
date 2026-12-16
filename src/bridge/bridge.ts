@@ -92,6 +92,7 @@ export type BridgeEngineOptions = {
   newId: () => string;
   newThreadPermissions?: () => ThreadPermissionSettings;
   now: () => number;
+  wakeOutbox?: () => void;
   listProjects?: () =>
     | Promise<readonly ProjectNavigationEntry[]>
     | readonly ProjectNavigationEntry[];
@@ -241,6 +242,7 @@ const LEGACY_ATTACHMENT_REJECTED_TEXT =
 export class BridgeEngine {
   readonly #approvals: ApprovalCoordinator | undefined;
   readonly #ilink: ILinkSender;
+  readonly #wakeOutbox: (() => void) | undefined;
   readonly #inboxDirectory: string | undefined;
   readonly #bridgeInstanceId: string | undefined;
   readonly #codex: CodexTurnStarter | undefined;
@@ -292,6 +294,7 @@ export class BridgeEngine {
     this.#bridgeInstanceId = options.bridgeInstanceId;
     this.#codex = options.codex;
     this.#ilink = options.ilink;
+    this.#wakeOutbox = options.wakeOutbox;
     this.#inboxDirectory = options.inboxDirectory;
     this.#leases = options.leases;
     this.#mainThreadId = options.mainThreadId;
@@ -322,12 +325,9 @@ export class BridgeEngine {
               this.#session.botId,
             )?.contextToken;
             if (!contextToken) throw new Error("E_ILINK_CONTEXT_MISSING");
-            try {
-              await this.#send(contextToken, text, clientId);
-            } catch (error) {
-              this.#state.deletePendingOutbox(clientId);
-              throw error;
-            }
+            // ApprovalCoordinator owns the deadline and retries. Never replay
+            // a live approval through the ordinary durable sender.
+            await this.#deliverText(clientId, contextToken, text);
           },
           ...(isLive ? { isLive } : {}),
           now: this.#now,
@@ -360,6 +360,17 @@ export class BridgeEngine {
     messages: readonly WireWeixinMessage[];
     onAccepted?: () => Promise<void>;
   }): Promise<{ accepted: number; sent: number }> {
+    const accepted = await this.acceptBatch(input);
+    if (accepted > 0) await input.onAccepted?.();
+    const sent = await this.drainInbox(input.beforeAcceptedMessage);
+    return { accepted, sent };
+  }
+
+  /** Commit the cursor and unique inputs together, without awaiting delivery. */
+  async acceptBatch(input: {
+    cursor: string;
+    messages: readonly WireWeixinMessage[];
+  }): Promise<number> {
     const parsed = input.messages.map((message) =>
       parseControllerMessage(message, this.#session.controllerUserId),
     );
@@ -370,22 +381,12 @@ export class BridgeEngine {
       ),
       controllerUserId: this.#session.controllerUserId,
     });
-    const prepared = new Map<
-      string,
-      {
-        body: string;
-        failure: DurableInboundFailureCode | null;
-        turnInput: DurableTurnInput | null;
-      }
-    >();
     const acceptedCandidates: InboundMessageInput[] = [];
     for (const message of parsed) {
       if (message.kind === "ignored") continue;
       let body = serializeDurableInboundFailure("unsupported-media");
       if (!knownMessageIds.has(message.messageId)) {
-        const result = await this.#prepareInboundMessage(message);
-        prepared.set(message.messageId, result);
-        body = result.body;
+        body = await this.#prepareInboundMessage(message);
         knownMessageIds.add(message.messageId);
       }
       acceptedCandidates.push({
@@ -403,46 +404,7 @@ export class BridgeEngine {
       nextCursor: input.cursor,
       updatedAtMs: this.#now(),
     });
-    const acceptedIds = new Set(accepted.acceptedMessageIds);
-    if (acceptedIds.size > 0) await input.onAccepted?.();
-    let sent = 0;
-    const processedAcceptedIds = new Set<string>();
-
-    for (const message of parsed) {
-      if (
-        message.kind === "ignored" ||
-        !acceptedIds.has(message.messageId) ||
-        processedAcceptedIds.has(message.messageId)
-      ) {
-        continue;
-      }
-      processedAcceptedIds.add(message.messageId);
-      await input.beforeAcceptedMessage?.();
-      const preparedMessage = prepared.get(message.messageId);
-      if (!preparedMessage) throw new Error("E_INBOUND_PREPARATION_MISSING");
-      if (preparedMessage.failure) {
-        this.#batchApprovalConfirmation = undefined;
-        await this.#send(
-          message.contextToken,
-          inboundFailureText(preparedMessage.failure),
-          this.#inboundReplyClientId(message.messageId),
-        );
-        this.#clearInbound(message.messageId);
-        await this.#cleanupMedia(this.#dedupeKey(message.messageId));
-        sent += 1;
-        continue;
-      }
-      if (!preparedMessage.turnInput) {
-        throw new Error("E_INBOUND_TURN_INPUT_MISSING");
-      }
-      sent += await this.#processAcceptedTurn({
-        contextToken: message.contextToken,
-        messageId: message.messageId,
-        turnInput: preparedMessage.turnInput,
-      });
-    }
-
-    return { accepted: accepted.acceptedMessageIds.length, sent };
+    return accepted.acceptedMessageIds.length;
   }
 
   async ingestCodexEvent(event: CodexEvent): Promise<boolean> {
@@ -889,8 +851,17 @@ export class BridgeEngine {
     await this.#persistRecoveredUnknownDiagnostics();
     this.#restoreTyping();
     await this.reconcilePendingWork();
-    for (const inbound of this.#state.listInboundMessages()) {
+    await this.drainInbox();
+    await this.#drainQueuedTurns();
+  }
+
+  /** Both startup and live delivery consume the same persisted FIFO. */
+  async drainInbox(beforeMessage?: () => Promise<void>): Promise<number> {
+    let sent = 0;
+    for (const inbound of this.#state.listInboundMessages(this.#session)) {
+      if (this.#closing) break;
       if (inbound.body === null) continue;
+      await beforeMessage?.();
       const dedupeKey = `${this.#session.botId}/${this.#session.controllerUserId}/${inbound.messageId}`;
       if (this.#state.hasScheduledDedupeKey(dedupeKey)) {
         const dispatch = this.#state.getDispatchIntentByDedupeKey(dedupeKey);
@@ -905,37 +876,34 @@ export class BridgeEngine {
         this.#clearInbound(inbound.messageId);
         continue;
       }
-      const failure = parseDurableInboundFailure(inbound.body);
-      if (failure) {
+      let failure = parseDurableInboundFailure(inbound.body);
+      let turnInput: DurableTurnInput | undefined;
+      if (!failure) {
+        try {
+          turnInput = parseDurableTurnInput(inbound.body);
+        } catch {
+          failure = "invalid-media";
+        }
+      }
+      if (!turnInput) {
         this.#batchApprovalConfirmation = undefined;
         await this.#send(
           inbound.contextToken,
-          inboundFailureText(failure),
+          inboundFailureText(failure ?? "invalid-media"),
           this.#inboundReplyClientId(inbound.messageId),
         );
         this.#clearInbound(inbound.messageId);
+        await this.#cleanupMedia(dedupeKey);
+        sent += 1;
         continue;
       }
-      let turnInput: DurableTurnInput;
-      try {
-        turnInput = parseDurableTurnInput(inbound.body);
-      } catch {
-        this.#batchApprovalConfirmation = undefined;
-        await this.#send(
-          inbound.contextToken,
-          inboundFailureText("invalid-media"),
-          this.#inboundReplyClientId(inbound.messageId),
-        );
-        this.#clearInbound(inbound.messageId);
-        continue;
-      }
-      await this.#processAcceptedTurn({
+      sent += await this.#processAcceptedTurn({
         contextToken: inbound.contextToken,
         messageId: inbound.messageId,
         turnInput,
       });
     }
-    await this.#drainQueuedTurns();
+    return sent;
   }
 
   async scheduleQueuedTurns(): Promise<void> {
@@ -1006,16 +974,8 @@ export class BridgeEngine {
 
   async #prepareInboundMessage(
     message: Exclude<ParsedControllerMessage, { kind: "ignored" }>,
-  ): Promise<{
-    body: string;
-    failure: DurableInboundFailureCode | null;
-    turnInput: DurableTurnInput | null;
-  }> {
-    const fail = (failure: DurableInboundFailureCode) => ({
-      body: serializeDurableInboundFailure(failure),
-      failure,
-      turnInput: null,
-    });
+  ): Promise<string> {
+    const fail = serializeDurableInboundFailure;
     if (message.kind === "unsupportedMedia") {
       return fail(
         message.mediaCandidates?.some(
@@ -1034,11 +994,7 @@ export class BridgeEngine {
         text: message.text,
         version: 1,
       };
-      return {
-        body: serializeDurableTurnInput(turnInput),
-        failure: null,
-        turnInput,
-      };
+      return serializeDurableTurnInput(turnInput);
     }
     if (message.hasUnsupportedMedia) return fail("unsupported-media");
 
@@ -1083,11 +1039,7 @@ export class BridgeEngine {
       version: 1,
     };
     try {
-      return {
-        body: serializeDurableTurnInput(turnInput),
-        failure: null,
-        turnInput,
-      };
+      return serializeDurableTurnInput(turnInput);
     } catch {
       return fail("invalid-media");
     }
@@ -1402,6 +1354,16 @@ export class BridgeEngine {
       createdAtMs,
       targetUserId: this.#session.controllerUserId,
     });
+    if (this.#wakeOutbox) {
+      this.#wakeOutbox();
+      return true;
+    }
+    await this.#deliverText(clientId, contextToken, text);
+    this.#state.confirmOutbox(clientId, this.#now());
+    return true;
+  }
+
+  async #deliverText(clientId: string, contextToken: string, text: string): Promise<void> {
     try {
       await this.#ilink.sendText({
         clientId,
@@ -1415,8 +1377,10 @@ export class BridgeEngine {
       this.#ilinkHealthy = false;
       throw error;
     }
-    this.#state.confirmOutbox(clientId, this.#now());
-    return true;
+  }
+
+  recordDeliveryHealth(healthy: boolean): void {
+    this.#ilinkHealthy = healthy;
   }
 
   async #persistUnknownDiagnostic(
@@ -1437,6 +1401,7 @@ export class BridgeEngine {
         targetUserId: this.#session.controllerUserId,
       });
     if (item.body === null) throw new Error("pending unknown diagnostic has no body");
+    if (this.#wakeOutbox) return this.#wakeOutbox();
     try {
       await this.#ilink.sendText({
         clientId: item.clientId,
@@ -1559,6 +1524,7 @@ export class BridgeEngine {
   }
 
   async #sendFinalOutbox(items: readonly OutboxItem[]): Promise<void> {
+    if (this.#wakeOutbox) return this.#wakeOutbox();
     for (const item of items) {
       if (item.status === "confirmed") continue;
       if (item.body === null) throw new Error("pending final reply has no body");

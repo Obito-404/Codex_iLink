@@ -482,14 +482,17 @@ export class SqliteState {
     return existingMessageIds;
   }
 
-  listInboundMessages(): InboundMessage[] {
+  listInboundMessages(pendingFor?: { botId: string; controllerUserId: string }): InboundMessage[] {
+    const filter = pendingFor
+      ? "WHERE body IS NOT NULL AND account_id = ? AND controller_user_id = ?"
+      : "";
     const rows = this.#database
       .prepare(
         `SELECT id, account_id, controller_user_id, message_id,
                 context_token, body, received_at_ms
-         FROM inbound_messages ORDER BY id`,
+         FROM inbound_messages ${filter} ORDER BY id`,
       )
-      .all() as Array<{
+      .all(...(pendingFor ? [pendingFor.botId, pendingFor.controllerUserId] : [])) as Array<{
       account_id: string;
       body: string | null;
       context_token: string;
@@ -1805,7 +1808,7 @@ export class SqliteState {
         `SELECT client_id, target_user_id, context_token, body, body_sha256,
                 status, created_at_ms, confirmed_at_ms
          FROM outbox WHERE status = 'pending'
-         ORDER BY created_at_ms, client_id`,
+           ORDER BY created_at_ms, rowid`,
       )
       .all() as OutboxRow[];
     return rows.map(outboxItemFromRow);

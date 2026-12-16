@@ -165,8 +165,8 @@ test("doctor reports an installed and enabled Guard without claiming hook trust"
   assert.deepEqual(
     checks.find((check) => check.name === "Hooks 信任"),
     {
-      detail: "需在 Codex Desktop 的 Hooks 页面人工审核；ilink 不自动读取或写入信任状态",
-      level: "info",
+      detail: "无法核实，请在 Codex Desktop 的 Hooks 页面人工检查 Codex iLink Guard",
+      level: "warn",
       name: "Hooks 信任",
     },
   );

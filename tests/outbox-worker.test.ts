@@ -158,7 +158,36 @@ test("pending outbox is replayed once with its original client and context ids",
   });
 });
 
-test("delivery uncertainty retries the same client id and then defers for this run", async () => {
+test("a deferred send wakes on its own deadline without another inbound message", async () => {
+  await withState(async (state) => {
+    let now = 1_000;
+    let calls = 0;
+    state.enqueueOutbox({
+      body: "hello", clientId: "stable", contextToken: "ctx", createdAtMs: now,
+      targetUserId: session.controllerUserId,
+    });
+    const worker = new OutboxWorker({
+      state, session, now: () => now, maxAttempts: 1,
+      ilink: { async sendText({ clientId }) {
+        assert.equal(clientId, "stable");
+        if (++calls < 3) throw new Error("offline");
+        return { clientId, accepted: true as const };
+      } },
+    });
+    assert.equal((await worker.drain()).failed, 1);
+    now += 29_999;
+    assert.equal((await worker.drain()).deferred, 1);
+    now += 1;
+    assert.equal((await worker.drain()).failed, 1);
+    now += 30_000;
+    assert.equal((await worker.drain()).deferred, 1);
+    now += 30_000;
+    assert.equal((await worker.drain()).confirmed, 1);
+    assert.equal(calls, 3);
+  });
+});
+
+test("delivery uncertainty retries the same client id and then defers until eligible", async () => {
   await withState(async (state) => {
     state.enqueueOutbox({
       body: "通知",

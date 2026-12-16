@@ -16,6 +16,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { BridgeDaemon } from "../src/daemon/bridge-daemon.ts";
+import { COMMAND_HELP } from "../src/bridge/commands.ts";
 import { SqliteState } from "../src/bridge/sqlite-state.ts";
 import { serializeDurableTurnInput } from "../src/bridge/turn-input.ts";
 import { SqliteTurnLeaseStore } from "../src/coordination/turn-lease.ts";
@@ -3522,7 +3523,7 @@ test("the next real controller message retries a delivery deferred for this daem
     assert.equal(state.getOutbox("original-deferred-client")?.status, "confirmed");
     assert.equal(sendTexts.length, 5);
     assert.equal(sendTexts.at(-2), "original undelivered reply");
-    assert.ok(sendTexts.at(-1)?.includes("s<n>"));
+    assert.equal(sendTexts.at(-1), COMMAND_HELP);
     await daemon.stop();
   } finally {
     leases.close();
@@ -3573,7 +3574,7 @@ test("a Desktop approval without a WeChat reply context falls back to Desktop", 
       },
       async sendText(input) {
         sent.push(input);
-        if (input.text.includes("p — projects")) {
+        if (input.text === COMMAND_HELP) {
           throw new Error("reply transport failed after accepting inbound");
         }
         return { accepted: true as const, clientId: input.clientId };
@@ -3606,7 +3607,7 @@ test("a Desktop approval without a WeChat reply context falls back to Desktop", 
     assert.equal(state.listPendingOutbox().length, 1);
     assert.equal(sent.length, 3);
     assert.equal(new Set(sent.map(({ clientId }) => clientId)).size, 1);
-    assert.ok(sent[0]?.text.includes("s<n>"));
+    assert.equal(sent[0]?.text, COMMAND_HELP);
     assert.equal(sent[0]?.contextToken, "ctx-first-controller");
     await daemon.stop();
   } finally {

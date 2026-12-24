@@ -2061,6 +2061,60 @@ test("startup reconciliation cancels restored typing when a terminal Desktop lea
   }
 });
 
+test("maintenance recovers an interrupted Desktop lease missing from the current history", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "codex-ilink-old-branch-"));
+  const database = join(directory, "state.sqlite");
+  const state = new SqliteState(database);
+  const leases = new SqliteTurnLeaseStore(database);
+  const threadId = "thread-branch";
+  const turnId = "old-turn";
+  const path = join(directory, `rollout-${threadId}_01a2a257-b1ac-76f0-9870-6ed1e92bef80.jsonl`);
+  let active = false;
+  const bridge = new BridgeEngine({
+    bridgeInstanceId: "restart",
+    codex: {
+      async readThread() {
+        const turns = active ? [{ id: turnId, status: "inProgress" }] : [];
+        return { thread: { id: threadId, path, turns } };
+      },
+      async resumeThread() { assert.fail("unexpected resume"); },
+      async startTurn() { assert.fail("unexpected submission"); },
+    },
+    ilink: { async sendText() { assert.fail("unexpected notification"); } },
+    leases,
+    newId: () => "unused",
+    now: Date.now,
+    session,
+    state,
+  });
+  t.after(() => {
+    bridge.close();
+    leases.close();
+    state.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const original = leases.tryAcquire({
+    createdAtMs: 100, instanceId: "desktop", operationId: turnId,
+    owner: "desktop", threadId, turnId,
+  });
+  if (!original.acquired) assert.fail("expected desktop lease");
+  const record = (event: object) =>
+    writeFileSync(path, JSON.stringify({ type: "event_msg", payload: event }) + "\n");
+  record({ type: "task_complete", turn_id: turnId, completed_at: 123 });
+  await bridge.reconcilePendingWork();
+  assert.deepEqual(leases.getLease(threadId), original.lease);
+  record({ type: "turn_aborted", turn_id: turnId, reason: "interrupted" });
+  active = true;
+  await bridge.reconcilePendingWork();
+  assert.deepEqual(leases.getLease(threadId), original.lease);
+  active = false;
+  await bridge.reconcilePendingWork();
+  assert.equal(leases.getLease(threadId), null);
+  leases.tryAcquire({ ...original.lease, createdAtMs: 200 });
+  assert.equal(leases.releaseFromDesktopTranscript(original.lease, path), false);
+  assert.equal(leases.getLease(threadId)?.createdAtMs, 200);
+});
+
 test("a long-running turn sends one durable progress notice without releasing its lease", async () => {
   const directory = mkdtempSync(join(tmpdir(), "codex-ilink-slow-turn-"));
   const databasePath = join(directory, "state.sqlite");

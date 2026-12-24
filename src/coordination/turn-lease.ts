@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { findFinishedDesktopLease } from "../../plugins/codex-ilink-probe/scripts/desktop-transcript.mjs";
 
 export type TurnLeaseOwner = "bridge" | "desktop";
 
@@ -226,6 +227,24 @@ export class SqliteTurnLeaseStore {
       expected.turnId,
     ) as { held: number } | undefined;
     return row?.held === 1;
+  }
+
+  releaseFromDesktopTranscript(lease: TurnLease, transcriptPath: string | null): boolean {
+    if (lease.owner !== "desktop" || lease.instanceId !== "desktop" ||
+        !lease.turnId || lease.operationId !== lease.turnId) return false;
+
+    const finished = findFinishedDesktopLease(this.#database, lease.threadId, null, transcriptPath);
+    if (finished?.turnId !== lease.turnId || finished.createdAtMs !== lease.createdAtMs) {
+      return false;
+    }
+    // A prompt or a delayed Stop may have changed the row during file I/O.
+    const result = this.#database.prepare(`
+      DELETE FROM turn_leases
+      WHERE thread_id = ? AND owner = 'desktop' AND instance_id = 'desktop'
+        AND operation_id = ? AND turn_id = ?
+        AND created_at_ms = ? AND stop_seen_at_ms IS ?
+    `).run(lease.threadId, lease.operationId, lease.turnId, lease.createdAtMs, finished.stopSeenAtMs);
+    return Number(result.changes) === 1;
   }
 
   /** Caller must first prove this exact Desktop turn is terminal. */

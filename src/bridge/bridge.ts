@@ -2509,20 +2509,21 @@ export class BridgeEngine {
     for (const lease of this.#leases.listLeases()) {
       if (lease.owner === "desktop") {
         if (!lease.turnId) continue;
-        let thread: Record<string, unknown>;
+        let thread: Record<string, unknown> | undefined;
         try {
           thread = (await this.#codex.readThread({ includeTurns: true, threadId: lease.threadId })).thread;
         } catch {
-          continue;
+          // The interrupted turn can be absent from the current branch.
         }
-        const turn = findThreadTurn(thread, lease.turnId);
-        if (
-          isTerminalTurnStatus(turn?.status) &&
-          this.#leases.releaseStoppedDesktop({
-            threadId: lease.threadId,
-            turnId: lease.turnId,
-          })
-        ) {
+        if (thread?.id !== undefined && thread.id !== lease.threadId) continue;
+        const turn = thread && findThreadTurn(thread, lease.turnId);
+        if (turn && !isTerminalTurnStatus(turn.status)) continue;
+        const stopped = turn && this.#leases.releaseStoppedDesktop({
+          threadId: lease.threadId,
+          turnId: lease.turnId,
+        });
+        const path = stringField(thread, "path") ?? null;
+        if (stopped || this.#leases.releaseFromDesktopTranscript(lease, path)) {
           releasedWork = true;
         }
         continue;

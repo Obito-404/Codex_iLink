@@ -212,6 +212,43 @@ test("an interrupted Desktop turn without Stop does not permanently block the ne
   }
 });
 
+test("a new history branch can take over an interrupted turn from an earlier segment", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codex-ilink-segments-"));
+  const database = join(root, "state.sqlite");
+  const leases = new SqliteTurnLeaseStore(database);
+  t.after(() => {
+    leases.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const day = join(root, "sessions", "2026", "12", "23");
+  mkdirSync(day, { recursive: true });
+  const oldPath = join(day, `rollout-2026-12-23T17-59-45-${threadId}_01a2a257-b1ac-76f0-9870-6ed1e92bef80.jsonl`);
+  const path = join(day, `rollout-2026-12-23T21-34-39-${threadId}_01a2a31c-6e1e-7203-9648-11039308cb2a.jsonl`);
+  const send = (turnId: string) => runHook(database, "UserPromptSubmit", {
+    hook_event_name: "UserPromptSubmit", session_id: threadId,
+    turn_id: turnId, transcript_path: toNamespacedPath(path),
+  }, { CODEX_HOME: root });
+  const aborted = (turnId: string) => JSON.stringify({
+    type: "event_msg",
+    payload: { type: "turn_aborted", turn_id: turnId, reason: "interrupted" },
+  }) + "\n";
+  leases.tryAcquire({
+    createdAtMs: new Date(2026, 11, 23, 21, 34, 28).getTime(),
+    instanceId: "desktop", owner: "desktop", operationId: "a", threadId, turnId: "a",
+  });
+  writeFileSync(path, aborted("unrelated"));
+  writeFileSync(oldPath.replace(threadId, "other-thread"), aborted("a"));
+  writeFileSync(oldPath, aborted("a").trimEnd());
+  assertBlocked(send("b"));
+  writeFileSync(oldPath, aborted("a"));
+  assertAllowed(send("b"));
+  assert.equal(leases.getLease(threadId)?.turnId, "b");
+  assertBlocked(send("c"));
+  writeFileSync(path, aborted("b"));
+  assertAllowed(send("c"));
+  assert.equal(leases.getLease(threadId)?.turnId, "c");
+});
+
 test("a stopped Desktop turn can hand off before notification processing finishes", (t) => {
   const localAppData = mkdtempSync(join(tmpdir(), "codex-ilink-handoff-"));
   const databasePath = join(localAppData, "Codex_iLink", "state.sqlite");

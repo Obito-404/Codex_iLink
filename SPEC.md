@@ -90,7 +90,7 @@ flowchart LR
 - Bridge 未运行、仲裁关闭时，Desktop Hook 在与仲裁开关相同的 `BEGIN IMMEDIATE` 临界区内 fail-open UPSERT 当前回合；仲裁启用与 Prompt 记录因此有确定先后，Bridge 启动时不会遗漏已在途的 Desktop 回合。状态库尚不存在时由 Hook 先创建最小租约表。
 - Bridge App Server 使用受控环境标记，触发的 `UserPromptSubmit` 只验证已有 Bridge 租约。Bridge `turn/completed` 只能释放自己持有且令牌匹配的租约。
 - 在线 `Stop` 在持久化后即确认接收。Bridge 在后台核实终态，凭精确 Stop 和对应终态释放 Desktop 租约，再判断是否发送通知。管道断开或在场检测超时不会撤销已持久化的 Stop。每批同时处理至多 4 个在线 Stop，其余由持久化任务重试。
-- 同一会话的新 Desktop Prompt 可按 [ADR-0011](./docs/adr/0011-shared-turns-require-an-atomic-lease.md) 核对 Hook 提供的本地 rollout，凭精确 Stop 加 `task_complete` 接续已结束的 Desktop 回合。唯一允许缺少 Stop 的情形是精确匹配旧 `turn_id` 的结构化 `turn_aborted` 且 `reason=interrupted`。事务内必须匹配完整旧令牌和 Stop 时间，不接管 Bridge 租约。独立 App Server 报告的 `interrupted` 不足以单独证明任务已结束。
+- 同一会话的新 Desktop Prompt 和 Bridge 后台核验可按 [ADR-0011](./docs/adr/0011-shared-turns-require-an-atomic-lease.md) 核对当前及先前分段的本地 rollout，凭精确 Stop 加 `task_complete` 接续或释放已结束的 Desktop 回合。唯一允许缺少 Stop 的情形是精确匹配旧 `turn_id` 的结构化 `turn_aborted` 且 `reason=interrupted`。事务内必须匹配完整旧令牌和 Stop 时间，不接管 Bridge 租约。独立 App Server 报告的 `interrupted` 不足以单独证明任务已结束。
 - 不同会话最多并行 3 个微信回合。
 - 使用 `thread/unarchive`、`thread/name/set`、`turn/start`、`thread/read` 等公开接口，不读取 Desktop 私有数据库。
 

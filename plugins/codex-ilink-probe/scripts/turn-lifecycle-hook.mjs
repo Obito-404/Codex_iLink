@@ -1,21 +1,17 @@
 import {
-  closeSync,
   existsSync,
-  fstatSync,
   mkdirSync,
-  openSync,
   readFileSync,
-  readSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { findFinishedDesktopLease } from "./desktop-transcript.mjs";
 import { spoolHookEvent } from "./hook-spool.mjs";
 
 const SAFE_THREAD_ID = /^[A-Za-z0-9-]+$/u;
 const GUARD_OBSERVATION_SOURCE = "codex-ilink-guard";
-const TRANSCRIPT_TAIL_LIMIT_BYTES = 1024 * 1024;
 const UNMANAGED_BUSY_TIMEOUT_MS = 250;
 const OBSERVATION_TOMBSTONE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
 const BLOCK_OUTPUT = {
@@ -429,127 +425,6 @@ function tryAcquireDesktopLease(database, threadId, turnId, finishedLease) {
       finishedLease.stopSeenAtMs,
     );
   return Number(replacement.changes) === 1 ? null : "changed";
-}
-
-function findFinishedDesktopLease(
-  database,
-  threadId,
-  nextTurnId,
-  transcriptPath,
-) {
-  const current = database
-    .prepare(`
-      SELECT
-        operation_id AS operationId,
-        turn_id AS turnId,
-        created_at_ms AS createdAtMs,
-        stop_seen_at_ms AS stopSeenAtMs
-      FROM turn_leases
-      WHERE thread_id = ?
-        AND owner = 'desktop'
-        AND instance_id = 'desktop'
-        AND operation_id = turn_id
-        AND turn_id <> ?
-    `)
-    .get(threadId, nextTurnId);
-  if (
-    typeof current?.operationId !== "string" ||
-    typeof current.turnId !== "string" ||
-    typeof current.createdAtMs !== "number" ||
-    !transcriptShowsTerminalTurn(transcriptPath, threadId, current)
-  ) {
-    return null;
-  }
-  return current;
-}
-
-function transcriptShowsTerminalTurn(transcriptPath, threadId, lease) {
-  if (!isTranscriptPathForThread(transcriptPath, threadId)) return false;
-
-  let descriptor;
-  try {
-    descriptor = openSync(transcriptPath, "r");
-    const stats = fstatSync(descriptor);
-    if (!stats.isFile() || !Number.isSafeInteger(stats.size) || stats.size < 1) {
-      return false;
-    }
-
-    const start = Math.max(0, stats.size - TRANSCRIPT_TAIL_LIMIT_BYTES);
-    const buffer = Buffer.alloc(stats.size - start);
-    let bytesRead = 0;
-    while (bytesRead < buffer.length) {
-      const count = readSync(
-        descriptor,
-        buffer,
-        bytesRead,
-        buffer.length - bytesRead,
-        start + bytesRead,
-      );
-      if (count === 0) break;
-      bytesRead += count;
-    }
-
-    let tail = buffer.subarray(0, bytesRead).toString("utf8");
-    if (start > 0) {
-      const firstLineEnd = tail.indexOf("\n");
-      if (firstLineEnd < 0) return false;
-      tail = tail.slice(firstLineEnd + 1);
-    }
-    if (!tail.endsWith("\n")) return false;
-
-    let finished = false;
-    for (const line of tail.slice(0, -1).split(/\r?\n/u)) {
-      if (!line.trim()) return false;
-      let record;
-      try {
-        record = JSON.parse(line);
-      } catch {
-        return false;
-      }
-      if (!record || typeof record !== "object" || Array.isArray(record)) {
-        return false;
-      }
-      const event = record.payload;
-      if (record.type !== "event_msg" || event?.turn_id !== lease.turnId) continue;
-      // A normal completion needs both the exact Stop and a durable end
-      // record. The host can omit Stop when the user interrupts the turn.
-      if (event.type === "turn_aborted" && event.reason === "interrupted") {
-        finished = true;
-      } else if (
-        event.type === "task_complete" &&
-        lease.stopSeenAtMs !== null &&
-        Number.isSafeInteger(event.completed_at) &&
-        event.completed_at > 0
-      ) {
-        finished = true;
-      }
-    }
-    return finished;
-  } catch {
-    return false;
-  } finally {
-    if (descriptor !== undefined) {
-      try {
-        closeSync(descriptor);
-      } catch {
-        // Recovery evidence is optional and remains fail-closed.
-      }
-    }
-  }
-}
-
-function isTranscriptPathForThread(transcriptPath, threadId) {
-  if (!transcriptPath || !isAbsolute(transcriptPath)) return false;
-  if (process.platform === "win32") {
-    // Windows Codex can pass a canonical \\?\C:\... path. Only allow
-    // ordinary drive paths and their local-drive verbatim equivalents.
-    const drivePath = transcriptPath.startsWith("\\\\?\\")
-      ? transcriptPath.slice(4)
-      : transcriptPath;
-    if (!/^[A-Za-z]:[\\/][^:\0]+$/u.test(drivePath)) return false;
-  }
-  const name = basename(transcriptPath);
-  return name.startsWith("rollout-") && name.endsWith(`-${threadId}.jsonl`);
 }
 
 function observeDesktopLease(database, threadId, turnId) {

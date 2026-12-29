@@ -291,10 +291,10 @@ flowchart LR
 
 - 支持平台限定为 Windows 10/11 x64；Windows on Arm 不在当前支持范围。
 - 稳定版本使用无预发布后缀的 SemVer、GitHub 正式 Release 和 npm `latest`；预发布版本使用 SemVer 预发布后缀、GitHub Pre-release 和 npm `next`，不得移动 `latest`。发布版本拒绝 `+build` metadata，保证 GitHub Environment 与预发布判定同源。
-- 稳定版 Windows 独立 exe 必须在 SEA 注入后通过 Authenticode 签名并重新生成 SHA-256；签名凭证缺失、签名无效或版本/标签不一致时发布流程 fail closed。预览版可不签名，但必须明确标记为 Pre-release。
+- Windows 独立 exe 在 SEA 注入后按当前发布环境的凭证决定是否签名。两项凭证均未配置时，只允许状态为 `NotSigned` 且无签名证书的程序，工作流和 Release 说明必须提示未签名。已配置时必须有完整的 PFX 和密码，签名有效且证书指纹一致后重算 SHA-256。配置不完整、签名异常或散列错误均阻止发布。
 - 每个预览版和稳定版独立 exe 都必须生成 GitHub build provenance attestation，将产物摘要绑定到候选 commit、tag ref 与 `release.yml`；公开 Release 的幂等重跑必须复验该来源身份，不能只信任可同时替换的 checksum。
-- npm 发布固定使用 npm `11.6.2`、GitHub Actions OIDC、Trusted Publishing 与 provenance，不保存长期 npm Token；publisher、Environment 或 OIDC 身份不匹配时 fail closed。预览标签进入 `preview-release`，稳定标签进入带人工审核和 PFX Secret 的 `stable-release` Environment。
-- PowerShell 安装器默认只取最新稳定 Release，并在落盘前强制校验 SHA-256 与 Authenticode；预览安装必须显式传入 `-Channel preview -Version <完整预发布版本>`，校验 SHA-256，并对无效签名给出明确警告。
+- npm 发布固定使用 npm `11.6.2`、GitHub Actions OIDC、Trusted Publishing 与 provenance，不保存长期 npm Token；publisher、Environment 或 OIDC 身份不匹配时 fail closed。预览标签进入 `preview-release`，稳定标签进入带人工审核的 `stable-release` Environment，签名凭证可选。
+- PowerShell 安装器默认只取最新稳定 Release。预览安装必须显式传入 `-Channel preview -Version <完整预发布版本>`。两个通道在替换旧版前均核对文件名、SHA-256 和 Authenticode。签名有效则正常安装，确实未签名则明确警告后安装，其他状态均拒绝。
 - 本地插件通过个人 Marketplace 安装。
 - 安装流程注册当前用户登录启动任务，完成二维码绑定，并明确输出 Hooks 人工审核步骤；未完成信任时不得把安装状态描述为 Hooks 已可用。
 - `ilink doctor` 检查 Guard 是否已安装并启用。`ilink status` 和 `ilink doctor` 通过 Bridge 使用的 App Server 的 `hooks/list` 核对当前目录的五项插件 Hook。插件来源、事件、命令、启用和可信状态必须全部匹配。接口不可用时提示人工核验，始终由用户决定信任。
@@ -344,7 +344,7 @@ flowchart LR
 22. 媒体下载、HTTP、超时、大小、URL、解密和落盘失败都产生明确脱敏微信回复，不提交空回合；错误与日志不泄露 CDN query 或密钥。
 23. 版本化媒体 payload 能跨 `inbound_messages`、`queued_turns`、`dispatch_intents` 和进程重启恢复；媒体文件保留到回合终态或未知提交完成对账，孤儿目录可安全清理。
 24. iLink 新建任务可用 `send_file(path)` 显式发送当前 thread canonical `cwd` 内的图片、视频或普通文件；登记后只发送私有不可变快照。Markdown 本地链接、普通路径、URL、cwd 外文件以及链接/硬链接均不会触发附件外发；无法补装工具的旧任务必须新建 iLink 任务后再发送。
-25. 版本、Git 标签与发布通道严格对应：预发布版本只进入 GitHub Pre-release 和 npm `next`；稳定版本进入正式 GitHub Release 和 npm `latest`，且未通过 Authenticode 签名时不能生成稳定发布。
+25. 版本、Git 标签与发布通道严格对应：预发布版本只进入 GitHub Pre-release 和 npm `next`；稳定版本进入正式 GitHub Release 和 npm `latest`，两个通道均要求散列与构建来源证明。无签名须明确披露，无效签名必须阻止发布。
 
 ## 17. 开发门禁
 

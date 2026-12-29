@@ -9,6 +9,28 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+function Assert-ILinkDownload([string] $Executable, [string] $Checksum) {
+  $assetName = Split-Path -Leaf $Executable
+  $checksumText = (Get-Content -LiteralPath $Checksum -Raw).Trim()
+  $tokens = $checksumText -split "\s+"
+  if ($tokens.Count -ne 2 -or $tokens[0] -notmatch "^[a-f0-9]{64}$" -or $tokens[1] -cne $assetName) {
+    throw "Release checksum is invalid."
+  }
+  $expectedHash = $tokens[0].ToLowerInvariant()
+  $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Executable).Hash.ToLowerInvariant()
+  if ($actualHash -ne $expectedHash) {
+    throw "SHA-256 verification failed."
+  }
+
+  $signature = Get-AuthenticodeSignature -LiteralPath $Executable
+  if ($signature.Status -eq [System.Management.Automation.SignatureStatus]::NotSigned -and
+      $null -eq $signature.SignerCertificate) {
+    Write-Warning "This executable is unsigned. SHA-256 matched, but Windows cannot verify the publisher."
+  } elseif ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+    throw "Authenticode verification failed: $($signature.Status)."
+  }
+}
+
 if ($Channel -eq "preview") {
   if ([string]::IsNullOrWhiteSpace($Version)) {
     throw "Preview installation requires an explicit -Version (for example 0.1.0-rc.4)."
@@ -41,24 +63,7 @@ try {
   Invoke-WebRequest -UseBasicParsing -Uri "$releaseBase/$assetName" -OutFile $downloadedExecutable
   Invoke-WebRequest -UseBasicParsing -Uri "$releaseBase/$checksumName" -OutFile $downloadedChecksum
 
-  $checksumText = (Get-Content -LiteralPath $downloadedChecksum -Raw).Trim()
-  $expectedHash = ($checksumText -split "\s+")[0].ToLowerInvariant()
-  if ($expectedHash -notmatch "^[a-f0-9]{64}$") {
-    throw "Release checksum is invalid."
-  }
-  $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $downloadedExecutable).Hash.ToLowerInvariant()
-  if ($actualHash -ne $expectedHash) {
-    throw "SHA-256 verification failed."
-  }
-
-  $signature = Get-AuthenticodeSignature -LiteralPath $downloadedExecutable
-  if ($Channel -eq "stable") {
-    if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
-      throw "Stable release Authenticode verification failed: $($signature.Status)."
-    }
-  } elseif ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
-    Write-Warning "Preview release is not backed by a valid Authenticode signature: $($signature.Status)."
-  }
+  Assert-ILinkDownload -Executable $downloadedExecutable -Checksum $downloadedChecksum
 
   if (Test-Path -LiteralPath $destination) {
     try {

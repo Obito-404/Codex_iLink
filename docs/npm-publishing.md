@@ -9,7 +9,7 @@
 | `package.json` 版本 | Git 标签 | GitHub | npm | Authenticode |
 | --- | --- | --- | --- | --- |
 | `1.2.3-beta.1`、`1.2.3-rc.1` 等 SemVer 预发布 | `v1.2.3-beta.1`、`v1.2.3-rc.1` | Pre-release | `next` | 可选 |
-| `1.2.3` 等无预发布后缀版本 | `v1.2.3` | 正式 Release | `latest` | 必须有效 |
+| `1.2.3` 等无预发布后缀版本 | `v1.2.3` | 正式 Release | `latest` | 可选 |
 
 标签必须严格等于 `v${package.json.version}`。发布策略拒绝 SemVer `+build` metadata，确保标签中的 `-` 只表示预发布通道。预发布版本不得移动 `latest`，稳定版本不得发布到 `next`；已经发布的版本号不得复用。
 
@@ -24,7 +24,7 @@
 | Workflow filename | `release.yml` |
 | Environment | 留空以覆盖两个通道；若 npm 侧绑定 Environment，必须与实际发布通道使用的环境精确一致 |
 
-仓库使用两个 GitHub Environment：预发布标签进入 `preview-release`，稳定标签进入 `stable-release`。`stable-release` 应配置 required reviewers，并保存稳定签名所需的两个 Environment Secret：
+仓库使用两个 GitHub Environment：预发布标签进入 `preview-release`，稳定标签进入 `stable-release`。`stable-release` 应配置 required reviewers。两个环境可分别选择签名方式。需要签名时，在对应环境同时配置下列两项 Secret。
 
 | Secret | 用途 |
 | --- | --- |
@@ -66,7 +66,7 @@ npm run release:check
 node scripts/release-policy.mjs --version 0.1.0-rc.4 --tag v0.1.0-rc.4 --json
 ```
 
-输出必须显示预期的 `githubPrerelease`、`npmTag` 和 `requiresAuthenticode`。版本无效或标签不精确匹配时脚本返回失败。
+输出应匹配预期的 `githubPrerelease` 和 `npmTag`。`requiresAuthenticode=false` 表示版本通道不强制持有证书。签名步骤独立检查凭证和最终文件。版本无效或标签不精确匹配时脚本返回失败。
 
 稳定版还必须完成并签署 [正式发布验收清单](./release-acceptance.md)。预览版可以保留外部实机项，但必须在 Release Notes 中逐项列明，不能把它描述为已完成稳定验收。
 
@@ -110,22 +110,22 @@ npm run build:sea
 Get-FileHash -Algorithm SHA256 ".\artifacts\codex-ilink-x86_64-pc-windows-msvc.exe"
 ```
 
-SEA 注入会使 Node.js 原始签名失效。稳定版必须在注入完成后调用：
+SEA 注入后，工作流会对两个通道运行以下命令。
 
 ```powershell
-.\scripts\sign-windows-release.ps1 -ExecutablePath .\artifacts\codex-ilink-x86_64-pc-windows-msvc.exe
+.\scripts\sign-windows-release.ps1 -ExecutablePath .\artifacts\codex-ilink-x86_64-pc-windows-msvc.exe -IfConfigured
 ```
 
-脚本使用 CI 注入的 PFX 凭证，校验 Authenticode 状态并在签名后重新生成 `.sha256`。也可以用 `-ChecksumPath` 指定校验文件。发布前再次确认：
+`-IfConfigured` 仅在两项 Secret 均未配置时允许未签名产物。此时必须为 `NotSigned` 且无签名证书，工作流会发出警告，并在 Release 说明中标明风险。手动运行且省略此参数时，脚本要求完整的 PFX 和密码。
 
 ```powershell
 Get-AuthenticodeSignature ".\artifacts\codex-ilink-x86_64-pc-windows-msvc.exe"
 Get-FileHash -Algorithm SHA256 ".\artifacts\codex-ilink-x86_64-pc-windows-msvc.exe"
 ```
 
-稳定版签名必须为 `Valid`，且散列必须与 `.sha256` 一致。缺少 PFX、密码、签名工具或有效签名时脚本失败；工作流必须在创建 GitHub Release 和发布 npm 前停止。预览版可以产出未签名 exe，但 GitHub 必须明确标记为 Pre-release，Windows SmartScreen 可能显示“未知发布者”。
+提供签名凭证时，脚本必须成功签名、复核 `Valid` 状态和证书指纹，并重算 `.sha256`。任何签名失败都将阻止发布。所有产物都要核对最终文件名和 SHA-256。未签名时，Windows 可能显示未知发布者。SHA-256 用于核对文件内容，不能证明发布者身份。
 
-两个通道都会在最终 exe 上生成 GitHub build provenance attestation。验证公开 Release 时，工作流除校验 SHA-256 和稳定版 Authenticode 外，还要求 attestation 的仓库、签发工作流、source digest 与 source ref 分别匹配当前仓库、`.github/workflows/release.yml`、候选 commit 和 tag ref；旧产物没有这份证明时不得按幂等重跑放行。
+两个通道都会在最终 exe 上生成 GitHub build provenance attestation。验证公开 Release 时，工作流除校验 SHA-256、签名状态和未签名提示 外，还要求 attestation 的仓库、签发工作流、source digest 与 source ref 分别匹配当前仓库、`.github/workflows/release.yml`、候选 commit 和 tag ref；旧产物没有这份证明时不得按幂等重跑放行。
 
 ## 7. 推送标签与 CI 发布
 
@@ -139,16 +139,16 @@ git push origin v0.1.0-rc.4
 `.github/workflows/release.yml` 在干净的 Windows x64 runner 上按顺序执行：
 
 1. 根据标签进入 `preview-release` 或 `stable-release` Environment，安装并精确校验 npm `11.6.2`；
-2. `scripts/release-policy.mjs` 校验标签与包版本，并确定 GitHub/npm 通道和签名要求；
+2. `scripts/release-policy.mjs` 校验标签与包版本，并确定 GitHub/npm 通道。
 3. 使用锁文件安装依赖，运行 `release:check`；
-4. 构建 Windows x64 独立 exe；稳定版注入 PFX、验证 Authenticode 并重算 SHA-256；两个通道都为最终 exe 生成绑定候选 SHA 的 build provenance；
+4. 构建 Windows x64 独立 exe，按环境签名或明确标记未签名。两个通道均校验 SHA-256，并为最终 exe 生成绑定候选 SHA 的 build provenance。
 5. 冒烟测试 exe，创建或更新 GitHub draft Release，并上传 exe 与 `.sha256`；已公开 Release 还必须通过既有产物的 provenance 复验；
 6. 串行化同一通道的发布，确认目标 dist-tag 只前进不回拨，再通过 npm Trusted Publishing 和 provenance 将同一版本发布到 `latest` 或 `next`；
 7. npm 成功或幂等确认后才公开 GitHub Release，并按策略设置 Pre-release / latest。
 
-发布步骤支持安全重跑：npm/OIDC 失败只留下 draft；npm 同版本已存在时，只有 `version`、`gitHead` 和目标 dist-tag 都与当前标签一致才跳过，否则 fail closed。npm 成功但 GitHub 最终公开失败时，重跑会校验 npm 身份并继续完成同一 draft。工作流按 `latest` / `next` 分别串行，并在首次发布前比较 SemVer，禁止把已经前进的 dist-tag 回拨到旧版本。若 GitHub Release 已公开，只在既有 exe、SHA-256、build provenance、稳定版 Authenticode 均有效且 npm 已是同一提交时允许幂等结束；不会为已公开 Release 倒序补发缺失的 npm 版本。
+发布步骤支持安全重跑：npm/OIDC 失败只留下 draft；npm 同版本已存在时，只有 `version`、`gitHead` 和目标 dist-tag 都与当前标签一致才跳过，否则 fail closed。npm 成功但 GitHub 最终公开失败时，重跑会校验 npm 身份并继续完成同一 draft。工作流按 `latest` / `next` 分别串行，并在首次发布前比较 SemVer，禁止把已经前进的 dist-tag 回拨到旧版本。若 GitHub Release 已公开，只在既有 exe、SHA-256、build provenance、签名状态与发布说明均通过核验且 npm 已是同一提交时允许幂等结束；不会为已公开 Release 倒序补发缺失的 npm 版本。
 
-不要在 CI 成功后再次手工执行 `npm publish`。稳定版缺少签名凭证时会 fail closed，不会降级为未签名稳定版；预览版和稳定版也不能通过手工参数改变由 SemVer 决定的 dist-tag。
+不要在 CI 成功后再次手工执行 `npm publish`。签名状态不改变由 SemVer 决定的 dist-tag。
 
 ## 8. 发布后验证
 
@@ -181,11 +181,11 @@ $installer = irm https://raw.githubusercontent.com/Obito-404/Codex_iLink/main/sc
 & ([scriptblock]::Create($installer)) -Channel preview -Version 0.1.0-rc.4
 ```
 
-预览安装必须提供不带 `v` 前缀的完整预发布版本，校验 SHA-256，并在签名无效时显示警告。稳定版安装默认使用 `-Channel stable`，且 Authenticode 无效时直接失败。稳定发布后还要从 GitHub 下载 exe 与 `.sha256`，重新验证 SHA-256 和 Authenticode，再完成一次真实安装冒烟。
+预览安装必须提供不带 `v` 前缀的完整预发布版本。稳定版安装默认使用 `-Channel stable`。两者都验证文件名和 SHA-256，未签名时警告，签名无效则停止。发布后应从 GitHub 下载 exe 与 `.sha256`，重新验证散列、签名状态、发布提示和来源证明，再完成一次真实安装验证。
 
 ## 9. 发布失败与安全事件
 
-- `WINDOWS_SIGNING_PFX_BASE64` 或 `WINDOWS_SIGNING_PFX_PASSWORD` 缺失/无效时，稳定版在签名步骤失败，npm 与 GitHub 都不发布；不得改成预览策略绕过。
+- 签名凭证只配置一项、内容无效或签名校验失败时，npm 与 GitHub 都不发布。应先核对凭证和构建，再重新运行。
 - npm CLI 不是精确的 `11.6.2`、Actions OIDC 请求环境缺失或 npm trusted publisher 不匹配时，npm 发布 fail closed，GitHub 只保留未公开 draft；修复外部配置后可安全重跑同一未变更候选。
 - 任一门禁失败时停止发布。候选 commit 未改变且尚无外部产物时可重跑失败工作流；代码、包内容或版本发生变化，或 npm/GitHub 任一侧已经发布时，必须使用新版本和新标签，不能移动旧标签。
 - 发现严重问题时发布新的修复版本，并对受影响 npm 版本执行 `npm deprecate`；不把 `unpublish` 当作常规回滚手段。

@@ -35,7 +35,7 @@
 - [ ] npm 包名所有权已完成一次性 bootstrap 引导；bootstrap 版本只在 `bootstrap` tag、已 deprecated，临时发布凭证已撤销；
 - [ ] npm `codex-ilink` 已把 `Obito-404/Codex_iLink` 的 `release.yml` 配置为 trusted publisher，且 Environment 约束覆盖目标通道；
 - [ ] GitHub 已配置 `preview-release` / `stable-release` Environment，稳定环境带 required reviewers；
-- [ ] `stable-release` 已配置 Authenticode PFX 两项 Secret；预览版不要求该凭证。
+- [ ] 确认当前环境签名方式。选择签名时配置完整的两项 PFX Secret，未签名时两项都留空并核对发布提示。
 
 前置条件确认人：________　日期：________
 
@@ -47,8 +47,8 @@
 | A2 [ ] | 预览通道 | SemVer 预发布版本被标记为 GitHub Pre-release，npm 只发布到 `next`，`latest` 保持原稳定版本不变。 |  |  |
 | A3 [ ] | 稳定通道 | 无预发布后缀的版本被标记为正式 GitHub Release，并发布到 npm `latest`。 |  |  |
 | A4 [ ] | npm OIDC 发布 | CI 精确使用 npm `11.6.2`，不注入长期 npm Token；OIDC trusted publisher 发布带 provenance，身份或 Environment 不匹配时 fail closed 且 GitHub 只保留 draft。 |  |  |
-| A5 [ ] | 签名与产物来源 | 稳定版 exe 的 `Get-AuthenticodeSignature` 为 `Valid`；缺少或无效签名凭证时 CI 必须失败，安装器也必须拒绝无效签名；签名后的 `.sha256` 匹配。两个通道的 `gh attestation verify` 都把 exe 摘要绑定到候选 SHA、tag ref 和 `release.yml`。 |  |  |
-| A6 [ ] | 安装器通道 | 默认安装器只取最新稳定版并强制验证签名；预览版只有在同时提供 `-Channel preview -Version <预发布版本>` 时安装，不隐式漂移到“最新预览”。 |  |  |
+| A5 [ ] | 签名与产物来源 | 已配置的签名必须为 `Valid` 且与证书匹配。未配置时必须为 `NotSigned` 且无证书，Release 须注明未签名。部分配置、签名无效或校验和不匹配时拒绝发布。最终 `.sha256` 匹配。两个通道的 `gh attestation verify` 都把 exe 摘要绑定到候选 SHA、tag ref 和 `release.yml`。 |  |  |
+| A6 [ ] | 安装器通道 | 默认只取最新稳定版。预览版必须指定 `-Channel preview -Version <预发布版本>`。两者都应在文件名或 SHA-256 不匹配、签名异常时拒绝，未签名且校验和匹配时警告后安装。 |  |  |
 | A7 [ ] | Windows 10 x64 干净安装（外部实机） | 从候选通道安装，运行 `ilink --help`、`ilink doctor`、`ilink setup`，均得到预期结果。 |  |  |
 | A8 [ ] | Windows 11 x64 干净安装（外部实机） | 从候选通道安装，运行 `ilink --help`、`ilink doctor`、`ilink setup`，均得到预期结果。 |  |  |
 | A9 [ ] | 升级与卸载（外部实机） | 从上一受支持版本升级后保留预期绑定/状态，Bridge 可启动；卸载后不残留启动项或插件，保留数据的行为与提示一致。 |  |  |
@@ -129,7 +129,7 @@
 | 角色 | 结论 | 姓名 / 日期 |
 | --- | --- | --- |
 | 工程验收 | 所有自动化门禁通过，候选 SHA 与产物一致。 |  |
-| 安全验收 | 身份、审批、附件边界和稳定版签名符合本清单。 |  |
+| 安全验收 | 身份、审批、附件边界、签名状态披露与来源校验符合本清单。 |  |
 | 产品验收 | 真实微信、主动通知与完整 E2E 符合预期。 |  |
 | 发布负责人 | `latest` 无未完成必选项；已批准发布。 |  |
 

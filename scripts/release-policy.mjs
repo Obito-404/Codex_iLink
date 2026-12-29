@@ -14,7 +14,9 @@ export function resolveReleasePolicy({ version, tag }) {
   return {
     githubPrerelease,
     npmTag: githubPrerelease ? "next" : "latest",
-    requiresAuthenticode: !githubPrerelease,
+    // The channel never requires a certificate. If supplied, the signing
+    // step still requires a complete PFX pair and a verified signature.
+    requiresAuthenticode: false,
     tag,
     version,
   };

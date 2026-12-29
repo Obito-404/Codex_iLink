@@ -48,8 +48,8 @@ jobs:
         run: pnpm release:check
       - name: Build standalone executable
         run: pnpm build:sea
-      - name: Sign stable executable with Authenticode PFX
-        if: steps.policy.outputs.requires_authenticode == 'true'
+      - name: Sign Windows executable when credentials are configured
+        id: signing
         shell: pwsh
         env:
           WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
@@ -57,13 +57,14 @@ jobs:
         run: >-
           ./scripts/sign-windows-release.ps1
           -ExecutablePath ./artifacts/codex-ilink-x86_64-pc-windows-msvc.exe
+          -IfConfigured
       - name: Verify release checksum
         shell: pwsh
         run: |
           $exe = ".\artifacts\codex-ilink-x86_64-pc-windows-msvc.exe"
           $checksum = (Get-Content -LiteralPath "$exe.sha256" -Raw).Trim() -split "\s+"
           $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($checksum.Count -lt 2 -or $checksum[0] -ne $actual -or $checksum[1] -ne (Split-Path -Leaf $exe)) {
+          if ($checksum.Count -ne 2 -or $checksum[0] -ne $actual -or $checksum[1] -cne (Split-Path -Leaf $exe)) {
             throw "发布产物 SHA-256 校验失败。"
           }
       - name: Smoke test standalone executable
@@ -78,20 +79,37 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTHENTICODE: ${{ steps.signing.outputs.authenticode }}
         run: |
           $tag = $env:GITHUB_REF_NAME
           $exe = ".\artifacts\codex-ilink-x86_64-pc-windows-msvc.exe"
           $checksum = "$exe.sha256"
-          $draftState = (& gh release view $tag --json isDraft --jq .isDraft 2>$null | Out-String).Trim()
+          if ($env:AUTHENTICODE -notin @("signed", "unsigned")) {
+            throw "缺少 Windows 签名状态。"
+          }
+          $unsignedNote = "> [!WARNING]`n> 本版 Windows EXE 未使用 Authenticode 签名，Windows 可能提示未知发布者。请核对 SHA-256 和 GitHub 构建来源证明。"
+          $releaseText = (& gh release view $tag --json isDraft,body 2>$null | Out-String).Trim()
           $viewExitCode = $LASTEXITCODE
           if ($viewExitCode -eq 0) {
-            if ($draftState -eq "true") {
+            $release = $releaseText | ConvertFrom-Json
+            $body = ([string]$release.body).Replace("`r`n", "`n")
+            if ($release.isDraft -isnot [bool]) { throw "无法识别 GitHub Release draft 状态。" }
+            if ($release.isDraft) {
+              # A retry can switch signing modes. Keep the existing release notes.
+              $updated = $body.Replace($unsignedNote, "").TrimStart()
+              if ($env:AUTHENTICODE -eq "unsigned") { $updated = "$unsignedNote`n`n$updated" }
+              if ($updated -cne $body) {
+                $notesPath = Join-Path $env:RUNNER_TEMP "ilink-release-notes.md"
+                [IO.File]::WriteAllText($notesPath, $updated)
+                gh release edit $tag --notes-file $notesPath
+                if ($LASTEXITCODE -ne 0) { throw "GitHub Release 签名说明更新失败。" }
+              }
               gh release upload $tag $exe $checksum --clobber
               if ($LASTEXITCODE -ne 0) {
                 throw "GitHub Release draft 产物上传失败。"
               }
               Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "was_public=false"
-            } elseif ($draftState -eq "false") {
+            } else {
               $verifyRoot = Join-Path ([IO.Path]::GetTempPath()) "codex-ilink-release-$([Guid]::NewGuid().ToString('N'))"
               New-Item -ItemType Directory -Path $verifyRoot | Out-Null
               try {
@@ -108,14 +126,17 @@ jobs:
                 }
                 $tokens = (Get-Content -LiteralPath $publishedChecksum -Raw).Trim() -split "\s+"
                 $publishedHash = (Get-FileHash -LiteralPath $publishedExe -Algorithm SHA256).Hash.ToLowerInvariant()
-                if ($tokens.Count -lt 2 -or $tokens[0] -ne $publishedHash -or $tokens[1] -ne $exeName) {
+                if ($tokens.Count -ne 2 -or $tokens[0] -ne $publishedHash -or $tokens[1] -cne $exeName) {
                   throw "已公开 GitHub Release 的 SHA-256 校验失败。"
                 }
-                if ("${{ steps.policy.outputs.requires_authenticode }}" -eq "true") {
-                  $publishedSignature = Get-AuthenticodeSignature -LiteralPath $publishedExe
-                  if ($publishedSignature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
-                    throw "已公开稳定版的 Authenticode 签名无效：$($publishedSignature.Status)"
+                $publishedSignature = Get-AuthenticodeSignature -LiteralPath $publishedExe
+                if ($publishedSignature.Status -eq [System.Management.Automation.SignatureStatus]::NotSigned -and
+                    $null -eq $publishedSignature.SignerCertificate) {
+                  if (-not $body.Contains($unsignedNote)) {
+                    throw "已公开的未签名程序缺少发布说明。"
                   }
+                } elseif ($publishedSignature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+                  throw "已公开的 Authenticode 签名无效。"
                 }
                 gh attestation verify $publishedExe `
                   --repo $env:GITHUB_REPOSITORY `
@@ -131,11 +152,9 @@ jobs:
               }
               Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "was_public=true"
               Write-Host "GitHub Release 已发布且既有产物有效；只允许幂等验证 npm。"
-            } else {
-              throw "无法识别 GitHub Release draft 状态：$draftState"
             }
           } else {
-            $previewNotes = @"
+            $previewNotes = @'
           > [!WARNING]
           > 这是用于正式验收的预发布候选版，不代表稳定版验收已经完成。
 
@@ -150,15 +169,16 @@ jobs:
           - 图片、文件、视频、语音及出站附件；
           - Desktop → 微信 → 同会话 → Desktop 完整端到端闭环。
 
-          完整标准见 `docs/release-acceptance.md`。预览版可能未签名，Windows 可能显示未知发布者。
-          "@
+          完整标准见 `docs/release-acceptance.md`。
+          '@
             $releaseArgs = @(
               "release", "create", $tag, $exe, $checksum,
               "--draft", "--generate-notes", "--verify-tag"
             )
-            if ("${{ steps.policy.outputs.github_prerelease }}" -eq "true") {
-              $releaseArgs += @("--notes", $previewNotes)
-            }
+            $notes = @()
+            if ($env:AUTHENTICODE -eq "unsigned") { $notes += $unsignedNote }
+            if ("${{ steps.policy.outputs.github_prerelease }}" -eq "true") { $notes += $previewNotes }
+            if ($notes.Count) { $releaseArgs += @("--notes", ($notes -join "`n`n")) }
             & gh @releaseArgs
             if ($LASTEXITCODE -ne 0) {
               throw "GitHub Release 创建失败。"

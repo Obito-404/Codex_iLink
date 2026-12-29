@@ -1,0 +1,26 @@
+name: 功能建议
+description: 描述一个希望通过微信或电脑完成的具体任务
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请用示例项目名和虚构消息说明场景，避免公开账号、凭证、聊天记录或本机路径。
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 你想完成什么任务
+      description: 你通常怎么操作？在哪一步遇到困难？
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望的使用方式
+      description: 可以写一段示例对话，说明你会发什么、期望在哪个会话看到什么结果。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 目前的替代方法
+      description: 如果已有解决办法，哪些地方仍然不方便？

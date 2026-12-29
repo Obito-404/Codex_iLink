@@ -9,21 +9,48 @@
 | 稳定版 | `latest` | 日常使用 |
 | 预览版 | `next` | 试用预发布功能 |
 
-日常使用请安装稳定版。预发布版本只进入 `next`，不会移动 `latest`。
-
-```powershell
-npm install --global codex-ilink@latest
-ilink setup
-```
+日常使用请安装稳定版。可以选择自带运行时的 Windows 独立版，也可以通过 npm 安装。两种方式都提供 `ilink` 命令，选择一种即可。
 
 ## 安装细节
 
+### 安装独立版
+
 从 GitHub Releases 下载 Windows 独立程序时，请先查看该版本的签名说明。未签名的版本可能显示“未知发布者”。请核对下载来源、SHA-256 和 GitHub 构建来源证明。PowerShell 安装器在程序未签名时会明确提示，在签名无效或文件校验失败时会停止安装。组织设备可能不允许运行未签名程序。
 
-`ilink setup` 会：
+使用[快速开始](../README.md#快速开始)中的安装脚本可以自动下载稳定版并设置 PATH。手动安装请按以下步骤操作。
+
+1. 从[最新正式版](https://github.com/Obito-404/Codex_iLink/releases/latest)下载同一版本的 `.exe` 和 `.exe.sha256`，放在同一个目录。
+2. 在该目录打开 PowerShell，运行下面的命令。第一行结果中的 `Hash` 应与校验文件里的散列一致，校验文件里的文件名也应与 EXE 一致。若不一致，请停止安装。
+
+   ```powershell
+   Get-FileHash -Algorithm SHA256 -LiteralPath .\codex-ilink-x86_64-pc-windows-msvc.exe
+   Get-Content -LiteralPath .\codex-ilink-x86_64-pc-windows-msvc.exe.sha256
+   ```
+
+3. 如已安装 GitHub CLI，可以在重命名前核对构建来源。以下示例适用于 v0.1.0，其他版本请替换标签。
+
+   ```powershell
+   gh attestation verify .\codex-ilink-x86_64-pc-windows-msvc.exe --repo Obito-404/Codex_iLink --signer-workflow Obito-404/Codex_iLink/.github/workflows/release.yml --source-ref refs/tags/v0.1.0 --deny-self-hosted-runners
+   ```
+
+4. 将核对过的程序重命名为 `ilink.exe`，放进固定目录，例如 `%LOCALAPPDATA%\Programs\Codex-iLink`。在 Windows 的「编辑账户的环境变量」中，将该目录加入当前用户的 `Path`。Guard 的 Hooks 会按名称查找 `ilink`。
+5. 重新打开 PowerShell 和 Codex Desktop，运行 `Get-Command ilink -All`，确认命令指向刚才的程序，再继续[绑定微信](#绑定微信)。
+
+### 通过 npm 安装
+
+使用 Node.js `>=22.23.1`。安装后若找不到 `ilink`，重新打开 PowerShell 和 Codex Desktop。
+
+```powershell
+node --version
+npm install --global codex-ilink@latest
+```
+
+### 绑定微信
+
+安装完成后，在 PowerShell 里运行 `ilink setup`。它会依次完成以下操作。
 
 1. 安装或更新 `Codex iLink Guard` 插件。
-2. 打开微信二维码并等待扫码绑定。
+2. 首次绑定时显示二维码，等待微信扫码。已有可用绑定时会跳过这一步。
 3. 注册当前 Windows 用户的登录启动任务。
 4. 启动后台 Bridge。
 5. 输出 Codex Hooks 的人工审核指引。
@@ -67,13 +94,12 @@ Bridge 在当前 Windows 用户会话中后台运行，不安装系统级 Servic
 
 ### 升级
 
-等待当前任务完成后，在 PowerShell 中升级到稳定版。
+等待当前任务完成后，运行 `ilink stop`。从预览版升级到 v0.1.0 前，先关闭仍可能写入状态库的 Codex Desktop，备份 `%LOCALAPPDATA%\Codex_iLink` 中的 `state.sqlite`。如果同一目录下还有 `state.sqlite-wal`，请一起备份。备份中可能含有待处理消息和凭证，只保存在受保护的本机目录。v0.1.0 会把数据库升级到 v20，避免用旧版直接打开升级后的数据库。
 
-```powershell
-ilink stop
-npm install --global codex-ilink@latest
-ilink setup
-```
+- **独立版**　重新运行[安装脚本](../README.md#快速开始)，或按[手动安装步骤](#安装独立版)核对新版程序并替换原位置的 `ilink.exe`。
+- **npm 版**　运行 `npm install --global codex-ilink@latest`。
+
+重新打开 Codex Desktop，运行 `ilink setup` 更新配置，然后用 `ilink doctor` 和 `ilink status` 核对版本、Hooks 与后台状态。
 
 如需试用预览版，先用 `npm view codex-ilink dist-tags` 查看版本。若 `next` 比当前版本旧，请勿直接降级，以免旧版无法读取升级后的状态库。
 
@@ -280,15 +306,17 @@ Codex iLink 最低支持 `0.144.2`，已验证 `0.144.x`。更高版本仍可继
 
 ## 卸载
 
-先在 Codex Desktop 的插件管理中移除 `Codex iLink Guard` 和 `codex-ilink` Marketplace，然后执行：
+等任务结束，在 Codex Desktop 的插件管理中移除 `Codex iLink Guard` 和 `codex-ilink` Marketplace。删除程序前先禁用登录启动并停止 Bridge。
 
 ```powershell
 ilink startup disable
 ilink stop
-npm uninstall --global codex-ilink
 ```
 
-先禁用启动任务，避免卸载后留下失效的登录启动入口。卸载不会自动删除 `%LOCALAPPDATA%\Codex_iLink` 中的绑定、状态和日志。
+- **独立版**　用 `Get-Command ilink -All` 核对程序位置，删除对应的 `ilink.exe`。如果为它单独添加了 PATH 目录，请从用户的 `Path` 中移除该条目。安装脚本默认使用 `%LOCALAPPDATA%\Programs\Codex-iLink`。
+- **npm 版**　执行 `npm uninstall --global codex-ilink`。
+
+两种方式都会保留 `%LOCALAPPDATA%\Codex_iLink` 中的绑定、状态和日志。
 
 ## 获取帮助
 

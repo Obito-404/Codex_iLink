@@ -1,0 +1,46 @@
+name: 故障报告
+description: 报告安装、微信收发、会话切换或任务执行中的问题
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先查看[故障排查](https://github.com/Obito-404/Codex_iLink/blob/main/docs/user-guide.md#故障排查)。
+        涉及安全漏洞请按[安全政策](https://github.com/Obito-404/Codex_iLink/blob/main/SECURITY.md)私下报告。
+        不要上传数据库或完整日志。请移除真实消息、令牌、二维码、微信标识、审批码、密钥及本机路径。
+  - type: dropdown
+    id: install
+    attributes:
+      label: 安装方式
+      options:
+        - Windows 独立版
+        - npm
+        - 源码运行
+        - 其他或不确定
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 请填写已知的 iLink、Windows、Codex 和 Node.js 版本。
+      placeholder: iLink 0.1.0，Windows 11 x64，Codex 0.144.2
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 如何复现
+      description: 从电脑或微信上的哪一步开始？按顺序描述操作，项目和会话可用 A、B 代替。
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 预期和实际结果
+      description: 你预期看到什么？实际发生了什么？是否每次都能复现？
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 已脱敏的诊断信息
+      description: 若与投递有关，可以摘录 ilink status 中的待发数量、失败类型和重试时间。
+      render: text

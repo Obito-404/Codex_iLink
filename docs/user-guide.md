@@ -18,6 +18,8 @@ ilink setup
 
 ## 安装细节
 
+从 GitHub Releases 下载 Windows 独立程序时，请先查看该版本的签名说明。未签名的版本可能显示“未知发布者”。请核对下载来源、SHA-256 和 GitHub 构建来源证明。PowerShell 安装器在程序未签名时会明确提示，在签名无效或文件校验失败时会停止安装。组织设备可能不允许运行未签名程序。
+
 `ilink setup` 会：
 
 1. 安装或更新 `Codex iLink Guard` 插件。

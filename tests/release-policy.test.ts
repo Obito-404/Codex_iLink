@@ -22,14 +22,14 @@ function runPolicy(version: string, tag: string, currentVersion?: string) {
   );
 }
 
-test("a stable package version maps to a signed latest release", () => {
+test("a stable package version maps to latest independently of certificate availability", () => {
   const result = runPolicy("1.2.3", "v1.2.3");
 
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), {
     githubPrerelease: false,
     npmTag: "latest",
-    requiresAuthenticode: true,
+    requiresAuthenticode: false,
     tag: "v1.2.3",
     version: "1.2.3",
   });
@@ -91,11 +91,17 @@ test("the release workflow serializes dist-tags and verifies public assets", () 
   assert.match(workflow, /gh release download \$tag/u);
   assert.match(workflow, /--signer-workflow/u);
   assert.match(workflow, /--source-digest \$env:GITHUB_SHA/u);
-  assert.match(workflow, /已公开稳定版的 Authenticode 签名无效/u);
+  assert.match(workflow, /-IfConfigured/u);
+  assert.match(workflow, /steps\.signing\.outputs\.authenticode/u);
+  assert.match(workflow, /已公开的 Authenticode 签名无效/u);
+  assert.match(workflow, /\$body\.Contains\(\$unsignedNote\)/u);
+  assert.match(workflow, /gh release edit \$tag --notes-file/u);
   assert.match(workflow, /GitHub Release 已公开但 npm 版本不存在/u);
   assert.match(workflow, /这是用于正式验收的预发布候选版/u);
   assert.match(workflow, /Desktop → 微信 → 同会话 → Desktop 完整端到端闭环/u);
-  assert.match(workflow, /\$releaseArgs \+= @\("--notes", \$previewNotes\)/u);
+  assert.match(workflow, /\$notes \+= \$previewNotes/u);
+  assert.match(workflow, /\$notes \+= \$unsignedNote/u);
+  assert.ok(workflow.indexOf("-IfConfigured") < workflow.indexOf("actions/attest-build-provenance@"));
   assert.ok(advanceGate >= 0 && advanceGate < publish);
 });
 
@@ -146,12 +152,26 @@ test("the workflow CLI reads package.json and writes typed GitHub outputs", () =
         `tag=v${version}`,
         `github_prerelease=${String(prerelease)}`,
         `npm_tag=${prerelease ? "next" : "latest"}`,
-        `requires_authenticode=${String(!prerelease)}`,
+        "requires_authenticode=false",
         "",
       ].join("\n"),
     );
   } finally {
     rmSync(directory, { force: true, recursive: true });
+  }
+});
+
+test("optional Windows signing rejects partial credentials, invalid signatures and altered files", () => {
+  const root = mkdtempSync(join(tmpdir(), "ilink-signing-"));
+  try {
+    const check = spawnSync(
+      process.platform === "win32" ? "powershell.exe" : "pwsh",
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", "tests/windows-signing.ps1", "-Root", root],
+      { cwd: process.cwd(), encoding: "utf8", windowsHide: true },
+    );
+    assert.equal(check.status, 0, check.stderr || check.stdout);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

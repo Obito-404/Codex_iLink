@@ -13,6 +13,7 @@ import test from "node:test";
 import { OutboxWorker } from "../src/bridge/outbox-worker.ts";
 import { SqliteState } from "../src/bridge/sqlite-state.ts";
 import { ILinkError, type ILinkSession } from "../src/ilink/protocol.ts";
+import { formatDeliveryStatus } from "../src/cli/ilink.ts";
 import {
   parseOutboundPayload,
   serializeOutboundPayload,
@@ -25,6 +26,184 @@ const session: ILinkSession = {
   botToken: "token",
   controllerUserId: "controller-a",
 };
+
+function enqueue(state: SqliteState, clientId: string, createdAtMs = 1): void {
+  state.enqueueOutbox({
+    body: "private text", clientId, contextToken: "private context",
+    createdAtMs, targetUserId: session.controllerUserId,
+  });
+}
+
+function receive(state: SqliteState, now: number, id = "1"): void {
+  const accountId = session.botId;
+  const controllerUserId = session.controllerUserId;
+  state.bindController({ accountId, userId: controllerUserId, boundAtMs: 0 });
+  state.acceptInboundBatch({
+    accountId, controllerUserId, nextCursor: id, updatedAtMs: now,
+    messages: [{ body: "st", contextToken: "new-" + id, messageId: id, receivedAtMs: now }],
+  });
+  state.clearInboundBody(accountId, controllerUserId, id);
+}
+
+test("explicit send refusals back off the channel, report safe facts and recover on a real input", async () => {
+  await withState(async (state) => {
+    let now = 1_000;
+    receive(state, now);
+    for (let i = 0; i < 10; i++) {
+      enqueue(state, "confirmed-" + i);
+      state.confirmOutbox("confirmed-" + i, now++);
+    }
+    for (let i = 0; i < 12; i++) enqueue(state, "pending-" + i, now);
+    let blocked = true;
+    const sent: string[] = [];
+    const worker = new OutboxWorker({
+      state, session, now: () => now,
+      async sleep() { assert.fail("no immediate retry on an explicit refusal"); },
+      ilink: { async sendText({ clientId }) {
+        sent.push(clientId);
+        if (blocked) throw new ILinkError({
+          kind: "send-refused", message: "private server message", ret: -2, clientId,
+        });
+        return { accepted: true, clientId };
+      } },
+    });
+    assert.deepEqual(await worker.drain(), { confirmed: 0, deferred: 10, failed: 2 });
+    const report = worker.status();
+    assert.equal(report.confirmedSinceInbound, 10);
+    assert.equal(report.lastInboundAtMs, 1_000);
+    assert.equal(report.pending, 12);
+    assert.equal(report.oldestPendingAtMs, now);
+    assert.equal(report.failure?.retryAtMs, now + 30_000);
+    assert.match(formatDeliveryStatus(report), /ret=-2.*微信接口拒收/u);
+    assert.doesNotMatch(JSON.stringify(report), /private|pending-|controller-a/u);
+    now += 29_999;
+    assert.equal((await worker.drain()).deferred, 12);
+    assert.equal(sent.length, 2);
+    now++;
+    assert.equal((await worker.drain()).failed, 2);
+    assert.equal(worker.status().failure?.retryAtMs, now + 60_000);
+    assert.equal(sent.length, 4);
+    receive(state, now, "2");
+    worker.resetDeferred();
+    blocked = false;
+    assert.equal((await worker.drain()).confirmed, 12);
+    assert.equal(worker.status().failure, undefined);
+    assert.equal(worker.status().pending, 0);
+  });
+});
+
+test("one refused payload does not block independent work, and a later success cannot hide the failure", async () => {
+  await withState(async (state) => {
+    enqueue(state, "bad");
+    enqueue(state, "good");
+    const health: boolean[] = [];
+    const worker = new OutboxWorker({
+      state, session, now: () => 10, onDeliveryHealth: (ok) => health.push(ok),
+      ilink: { async sendText({ clientId }) {
+        if (clientId === "bad") throw new ILinkError({ kind: "send-refused", ret: -2, message: "no" });
+        return { accepted: true, clientId };
+      } },
+    });
+    assert.deepEqual(await worker.drain(), { confirmed: 1, deferred: 0, failed: 1 });
+    assert.equal(health.at(-1), false);
+    assert.equal(worker.status().failure?.ret, -2);
+  });
+});
+
+test("on restart a reply precedes scheduled and ordinary notices, only whole stale Desktop groups collapse", async () => {
+  await withState(async (state) => {
+    const now = 2_000_000;
+    const partial = "codex-ilink:desktop:t:partial:final:part:";
+    const automation = "codex-ilink:automation:t:a:final";
+    const fresh = "codex-ilink:desktop:t:fresh:final";
+    const reply = "codex-ilink:inbound:bot-a:1:reply";
+    const final = "codex-ilink:wechat:final";
+    enqueue(state, partial + 1);
+    enqueue(state, partial + 2);
+    state.confirmOutbox(partial + 1, 2);
+    for (let i = 0; i < 18; i++) {
+      const id = "codex-ilink:desktop:t:missed-" + i + ":final";
+      if (i < 12) {
+        enqueue(state, id + ":part:1");
+        enqueue(state, id + ":part:2");
+      } else enqueue(state, id);
+    }
+    enqueue(state, automation);
+    enqueue(state, fresh, now - 1000);
+    receive(state, now);
+    enqueue(state, reply, now + 1);
+    enqueue(state, final, now + 2);
+    const sent: string[] = [];
+    const worker = new OutboxWorker({
+      state, session, now: () => now + 3,
+      ilink: { async sendText({ clientId, text, contextToken }) {
+        sent.push(clientId);
+        if (clientId.includes("desktop-summary")) {
+          assert.match(text, /18 条/u);
+          assert.doesNotMatch(text, /private/u);
+          assert.equal(contextToken, "new-1");
+        }
+        return { accepted: true, clientId };
+      } },
+    });
+    assert.equal((await worker.drain()).confirmed, 6);
+    assert.deepEqual(sent.slice(0, 5), [reply, final, automation, partial + 2, fresh]);
+    assert.match(sent[5]!, /^codex-ilink:desktop-summary:18:/u);
+    assert.equal(state.outboxStats().pending, 0);
+    assert.equal(state.listLiveNotificationRoutes(now + 5).length, 0);
+  });
+});
+
+test("lifting the inbox barrier during a reply cannot flush the raw Desktop backlog", async () => {
+  await withState(async (state) => {
+    const now = 2_000_000;
+    const reply = "codex-ilink:inbound:bot-a:1:reply";
+    enqueue(state, "codex-ilink:desktop:t:a:final");
+    enqueue(state, "codex-ilink:desktop:t:b:final");
+    receive(state, now);
+    enqueue(state, reply, now);
+    let held = true;
+    const sent: string[] = [];
+    const worker = new OutboxWorker({
+      state, session, now: () => now, deferNotifications: () => held,
+      ilink: { async sendText({ clientId }) {
+        sent.push(clientId);
+        held = false;
+        return { accepted: true, clientId };
+      } },
+    });
+    assert.equal((await worker.drain()).deferred, 2);
+    assert.deepEqual(sent, [reply]);
+    assert.equal((await worker.drain()).confirmed, 1);
+    assert.match(sent[1]!, /^codex-ilink:desktop-summary:2:/u);
+  });
+});
+
+test("the clock alone cannot collapse notices and stale compaction rolls back atomically", async () => {
+  await withState(async (state) => {
+    receive(state, 1);
+    const a = "codex-ilink:desktop:t:a:final";
+    const b = "codex-ilink:desktop:t:b:final";
+    enqueue(state, a, 2);
+    enqueue(state, b, 3);
+    assert.throws(() => state.replacePendingWithSummary([a, "missing"], {
+      body: "summary", clientId: "summary", contextToken: "ctx",
+      createdAtMs: 4, targetUserId: session.controllerUserId,
+    }), /E_OUTBOX_SUMMARY_STALE/u);
+    assert.equal(state.getOutbox(a)?.status, "pending");
+    assert.equal(state.getOutbox("summary"), null);
+    const sent: string[] = [];
+    const worker = new OutboxWorker({
+      state, session, now: () => 90_000_000,
+      ilink: { async sendText({ clientId }) {
+        sent.push(clientId);
+        return { accepted: true, clientId };
+      } },
+    });
+    await worker.drain();
+    assert.deepEqual(sent, [a, b]);
+  });
+});
 
 test("an outbox item without context is deferred without a failed attempt", async () => {
   await withState(async (state) => {

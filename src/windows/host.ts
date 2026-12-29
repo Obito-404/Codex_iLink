@@ -8,11 +8,12 @@ import {
 } from "node:net";
 
 import { SqliteState } from "../bridge/sqlite-state.ts";
+import type { DeliveryStatus } from "../bridge/outbox-worker.ts";
 import { CodexRuntime } from "../codex/codex-runtime.ts";
 import { SqliteTurnLeaseStore } from "../coordination/turn-lease.ts";
 import { BridgeDaemon } from "../daemon/bridge-daemon.ts";
 import { HookReceiver } from "../hooks/hook-receiver.ts";
-import { ILinkClient } from "../ilink/ilink-client.ts";
+import { ILinkClient, type ILinkClientOptions } from "../ilink/ilink-client.ts";
 import { ILinkError, type ILinkSession } from "../ilink/protocol.ts";
 import { InboundMediaStore } from "../media/inbound-media.ts";
 import { desktopCodexAppServerCommand } from "./desktop-codex.ts";
@@ -27,6 +28,7 @@ import {
   PowerRequestController,
 } from "./power-request.ts";
 import { getPresence, getPresenceObservation } from "./presence.ts";
+import { LocalHealthAlert } from "./health-alert.ts";
 import { runtimePaths, userPipePath } from "./runtime-paths.ts";
 
 export {
@@ -41,7 +43,9 @@ const DEFAULT_AUTH_EXPIRED_RETRY_MS = 60 * 60 * 1_000;
 export type HostPhase = "running" | "starting" | "stopping";
 
 export type HostStatus = {
+  delivery?: DeliveryStatus;
   ilinkAuthPausedUntilMs?: number;
+  pollFailedSinceMs?: number;
   phase: HostPhase;
   pid: number;
   startedAtMs: number;
@@ -303,6 +307,7 @@ export async function runHostLifecycle(
   resources: HostLifecycleResources,
   options: {
     onStarted?: () => void;
+    onPollSuccess?: () => void;
     onRetry?: SerialPollingLoopOptions["onRetry"];
     signal: AbortSignal;
   },
@@ -314,7 +319,10 @@ export async function runHostLifecycle(
     options.onStarted?.();
     await runSerialPollingLoop({
       ...(options.onRetry ? { onRetry: options.onRetry } : {}),
-      poll: (signal) => resources.daemon.pollOnce(signal),
+      poll: async (signal) => {
+        await resources.daemon.pollOnce(signal);
+        options.onPollSuccess?.();
+      },
       signal: options.signal,
     });
   } catch (error) {
@@ -356,6 +364,7 @@ export async function runHostLifecycle(
 }
 
 export type RunWindowsHostOptions = {
+  createILinkClient?: (options: ILinkClientOptions, state: Pick<SqliteState, "getILinkState">) => ILinkClient;
   environment?: NodeJS.ProcessEnv;
   onRetry?: SerialPollingLoopOptions["onRetry"];
   signal?: AbortSignal;
@@ -375,6 +384,7 @@ export async function runWindowsHost(
   const startedAtMs = Date.now();
   let phase: HostPhase = "starting";
   let ilinkAuthPausedUntilMs: number | undefined;
+  let pollFailedSinceMs: number | undefined;
   const localAbort = new AbortController();
   const forwardAbort = (): void => {
     phase = "stopping";
@@ -383,15 +393,21 @@ export async function runWindowsHost(
   if (options.signal?.aborted) forwardAbort();
   else options.signal?.addEventListener("abort", forwardAbort, { once: true });
 
+  let daemon: BridgeDaemon | undefined;
+  const snapshot = (): HostStatus => {
+    const status: HostStatus = { phase, pid: process.pid, startedAtMs };
+    if (ilinkAuthPausedUntilMs !== undefined) status.ilinkAuthPausedUntilMs = ilinkAuthPausedUntilMs;
+    if (pollFailedSinceMs !== undefined) status.pollFailedSinceMs = pollFailedSinceMs;
+    try {
+      const delivery = daemon?.deliveryStatus();
+      if (delivery) status.delivery = delivery;
+    } catch {
+      // A busy or closing database must not prevent a stop request.
+    }
+    return status;
+  };
   const control = await HostControlServer.start({
-    onStatus: () => ({
-      ...(ilinkAuthPausedUntilMs !== undefined
-        ? { ilinkAuthPausedUntilMs }
-        : {}),
-      phase,
-      pid: process.pid,
-      startedAtMs,
-    }),
+    onStatus: snapshot,
     onStop: () => {
       phase = "stopping";
       localAbort.abort(new Error("E_HOST_STOP_REQUESTED"));
@@ -426,16 +442,16 @@ export async function runWindowsHost(
       environment,
     });
     codex = runtime;
-    const ilink = new ILinkClient({
+    const clientOptions: ILinkClientOptions = {
       onAuthExpired: ({ pausedUntilMs }) => {
         ilinkAuthPausedUntilMs = pausedUntilMs;
       },
-    });
+    };
+    const ilink = options.createILinkClient?.(clientOptions, activeState) ?? new ILinkClient(clientOptions);
     const media = new InboundMediaStore({
       rootDirectory: paths.mediaDirectory,
     });
     power = new PowerRequestController(createPowerRequestCommand());
-    let daemon: BridgeDaemon | undefined;
     hookReceiver = new HookReceiver({
       onEvent: (event, signal, delivery) =>
         daemon?.ingestHookEvent(event, signal, delivery),
@@ -480,31 +496,39 @@ export async function runWindowsHost(
       session,
       state,
     });
+    const alerts = new LocalHealthAlert(paths.dataDirectory);
+    let monitor: NodeJS.Timeout | undefined;
     try {
       await runHostLifecycle(
         { daemon, leases, power, state },
         {
-          onRetry:
-            options.onRetry ??
-            ((error, delayMs, failureCount) => {
-              if (error instanceof ILinkError && error.kind === "auth-expired") {
-                console.error(
-                  `[ilink] 微信登录已失效；已暂停请求 ${String(Math.round(delayMs / 60_000))} 分钟。请执行 ilink stop、ilink login --force、ilink start。`,
-                );
-                return;
-              }
+          onPollSuccess: () => { pollFailedSinceMs = undefined; },
+          onRetry: (error, delayMs, failureCount) => {
+            pollFailedSinceMs ??= Date.now();
+            if (options.onRetry) return options.onRetry(error, delayMs, failureCount);
+            if (error instanceof ILinkError && error.kind === "auth-expired") {
               console.error(
-                `[ilink] poll failed (${failureCount}); retry in ${delayMs}ms:`,
-                safeErrorMessage(error),
+                `[ilink] 微信登录已失效；已暂停请求 ${String(Math.round(delayMs / 60_000))} 分钟。请执行 ilink stop、ilink login --force、ilink start。`,
               );
-            }),
+              return;
+            }
+            console.error(
+              `[ilink] poll failed (${failureCount}); retry in ${delayMs}ms:`,
+              safeErrorMessage(error),
+            );
+          },
           onStarted: () => {
             phase = "running";
+            monitor = setInterval(() => {
+              if (!localAbort.signal.aborted) alerts.check(snapshot(), Date.now());
+            }, 30_000);
+            monitor.unref();
           },
           signal: localAbort.signal,
         },
       );
     } finally {
+      clearInterval(monitor);
       // runHostLifecycle owns these resources as soon as it is invoked.
       state = undefined;
       leases = undefined;
@@ -576,6 +600,7 @@ function isHostControlResponse(value: unknown): value is HostControlResponse {
       status.phase === "stopping") &&
     Number.isSafeInteger(status.pid) &&
     Number.isSafeInteger(status.startedAtMs) &&
+    (status.pollFailedSinceMs === undefined || Number.isSafeInteger(status.pollFailedSinceMs)) &&
     (status.ilinkAuthPausedUntilMs === undefined ||
       Number.isSafeInteger(status.ilinkAuthPausedUntilMs))
   );

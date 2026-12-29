@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { RecoveryStore } from "./recovery-store.ts";
+import { parseDesktopNotificationClientId } from "./desktop-notification-identity.ts";
+import { exactServerMessageId } from "../ilink/message-id.ts";
 
 import type { ReleaseTurnLeaseInput } from "../coordination/turn-lease.ts";
 import { outboundMediaPathKey } from "../media/outbound-media.ts";
@@ -35,6 +38,7 @@ export type InboundMessage = Omit<InboundMessageInput, "body"> & {
 };
 
 export type Binding = {
+  viaQuote?: true;
   expiresAtMs: number;
   projectPath: string | null;
   threadId: string;
@@ -158,6 +162,13 @@ export type PendingOutboxInput = Pick<
   "body" | "clientId" | "contextToken" | "createdAtMs" | "targetUserId"
 >;
 
+export type OutboxStats = {
+  pending: number;
+  oldestPendingAtMs: number | null;
+  lastInboundAtMs: number | null;
+  confirmedSinceInbound: number;
+};
+
 export type BridgeRuntime = {
   arbitrationEnabled: boolean;
   instanceId: string;
@@ -197,6 +208,7 @@ export type ILinkSession = {
 
 export class SqliteState {
   readonly #database: DatabaseSync;
+  readonly recovery: RecoveryStore;
 
   constructor(path: string) {
     mkdirSync(dirname(path), { recursive: true });
@@ -205,6 +217,9 @@ export class SqliteState {
       "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;",
     );
     this.#migrate();
+    this.recovery = new RecoveryStore(
+      this.#database, (operation) => this.#transaction(operation), (item) => this.enqueueOutbox(item),
+    );
   }
 
   close(): void {
@@ -276,6 +291,9 @@ export class SqliteState {
         .prepare(
           `DELETE FROM inbound_messages
            WHERE body IS NULL AND accepted_at_ms <= ?
+             AND NOT EXISTS (
+               SELECT 1 FROM control_intents WHERE inbound_id = inbound_messages.id
+             )
              AND NOT EXISTS (
                SELECT 1 FROM queued_turns
                WHERE queued_turns.dedupe_key =
@@ -385,7 +403,8 @@ export class SqliteState {
     accountId: string;
     controllerUserId: string;
     messages: readonly InboundMessageInput[];
-    nextCursor: string;
+    nextCursor: string | null;
+    preaccepted?: ReadonlySet<string>;
     updatedAtMs: number;
   }): { acceptedMessageIds: string[]; duplicateCount: number } {
     return this.#transaction(() => {
@@ -401,6 +420,7 @@ export class SqliteState {
          ON CONFLICT (account_id, controller_user_id, message_id) DO NOTHING`,
       );
       const acceptedMessageIds: string[] = [];
+      let latestContextToken: string | null = null;
       for (const message of input.messages) {
         const result = insert.run(
           input.accountId,
@@ -411,10 +431,16 @@ export class SqliteState {
           message.receivedAtMs,
           input.updatedAtMs,
         );
-        if (Number(result.changes) === 1) acceptedMessageIds.push(message.messageId);
+        if (Number(result.changes) === 1) {
+          acceptedMessageIds.push(message.messageId);
+          latestContextToken = message.contextToken;
+        } else if (input.preaccepted?.has(message.messageId)) {
+          // The early read-only query may be the final message on the wire.
+          latestContextToken = message.contextToken;
+        }
       }
 
-      const latestContextToken = input.messages.at(-1)?.contextToken ?? null;
+      if (acceptedMessageIds.length) this.recovery.resetDelivery();
       this.#database
         .prepare(
           `INSERT INTO ilink_state (account_id, cursor, context_token, updated_at_ms)
@@ -426,7 +452,7 @@ export class SqliteState {
         )
         .run(
           input.accountId,
-          input.nextCursor,
+          input.nextCursor ?? this.getILinkState(input.accountId)?.cursor ?? "",
           latestContextToken,
           input.updatedAtMs,
         );
@@ -578,9 +604,10 @@ export class SqliteState {
     this.#database
       .prepare(
         `INSERT INTO bindings
-          (singleton, thread_id, project_path, expires_at_ms, updated_at_ms)
-         VALUES (1, ?, ?, ?, ?)
+          (singleton, thread_id, project_path, expires_at_ms, updated_at_ms, via_quote)
+         VALUES (1, ?, ?, ?, ?, ?)
          ON CONFLICT (singleton) DO UPDATE SET
+           via_quote = excluded.via_quote,
            thread_id = excluded.thread_id,
            project_path = excluded.project_path,
            expires_at_ms = excluded.expires_at_ms,
@@ -592,6 +619,7 @@ export class SqliteState {
         binding.projectPath,
         binding.expiresAtMs,
         binding.updatedAtMs,
+        binding.viaQuote ? 1 : 0,
       );
   }
 
@@ -603,35 +631,19 @@ export class SqliteState {
           "UPDATE bridge_settings SET selected_project_path = ? WHERE singleton = 1",
         )
         .run(binding.projectPath);
-      this.#database
-        .prepare(
-          `INSERT INTO bindings
-            (singleton, thread_id, project_path, expires_at_ms, updated_at_ms)
-           VALUES (1, ?, ?, ?, ?)
-           ON CONFLICT (singleton) DO UPDATE SET
-             thread_id = excluded.thread_id,
-             project_path = excluded.project_path,
-             expires_at_ms = excluded.expires_at_ms,
-             updated_at_ms = excluded.updated_at_ms,
-             expiry_notified_at_ms = NULL`,
-        )
-        .run(
-          binding.threadId,
-          binding.projectPath,
-          binding.expiresAtMs,
-          binding.updatedAtMs,
-        );
+      this.setBinding(binding);
     });
   }
 
   getBinding(nowMs: number): Binding | null {
     const row = this.#database
       .prepare(
-        `SELECT thread_id, project_path, expires_at_ms, updated_at_ms
+        `SELECT thread_id, project_path, expires_at_ms, updated_at_ms, via_quote
          FROM bindings WHERE singleton = 1 AND expires_at_ms > ?`,
       )
       .get(nowMs) as
       | {
+          via_quote: number;
           expires_at_ms: number;
           project_path: string | null;
           thread_id: string;
@@ -640,6 +652,7 @@ export class SqliteState {
       | undefined;
     return row
       ? {
+          ...(row.via_quote ? { viaQuote: true as const } : {}),
           expiresAtMs: row.expires_at_ms,
           projectPath: row.project_path,
           threadId: row.thread_id,
@@ -806,6 +819,31 @@ export class SqliteState {
     return rows.map(desktopTurnObservationFromRow);
   }
 
+  listBlockedDesktopObservations(afterThreadId: string, limit: number): DesktopTurnObservation[] {
+    const rows = this.#database.prepare(`
+      SELECT thread_id, turn_id, created_at_ms, stop_seen_at_ms
+      FROM desktop_turn_observations AS o
+      WHERE stop_seen_at_ms IS NULL AND EXISTS (
+        SELECT 1 FROM queued_turns AS q WHERE q.thread_id = o.thread_id
+      )
+      ORDER BY thread_id <= ?, thread_id LIMIT ?
+    `).all(afterThreadId, limit) as DesktopTurnObservationRow[];
+    return rows.map(desktopTurnObservationFromRow);
+  }
+
+  releaseInterruptedObservation(observation: DesktopTurnObservation, nowMs: number): boolean {
+    return this.#transaction(() => {
+      const { threadId, turnId, createdAtMs } = observation;
+      const deleted = this.#database.prepare(`
+        DELETE FROM desktop_turn_observations
+        WHERE thread_id = ? AND turn_id = ? AND created_at_ms = ? AND stop_seen_at_ms IS NULL
+      `).run(threadId, turnId, createdAtMs);
+      if (!deleted.changes) return false;
+      this.recordDesktopTurnStopTombstone({ stoppedAtMs: nowMs, threadId, turnId });
+      return true;
+    });
+  }
+
   releaseStoppedDesktopTurnObservation(input: {
     threadId: string;
     turnId: string;
@@ -892,6 +930,22 @@ export class SqliteState {
   putTerminalNotificationJob(
     input: Omit<TerminalNotificationJob, "expiresAtMs">,
   ): TerminalNotificationJob {
+    return this.#transaction(() => {
+      // A replay of the same Stop must preserve its backoff. A newer Stop
+      // or stronger Desktop evidence should be checked without a long wait.
+      this.#database.prepare(`
+        DELETE FROM terminal_retries WHERE thread_id = ? AND turn_id = ?
+          AND EXISTS (SELECT 1 FROM terminal_notification_jobs j
+            WHERE j.thread_id = terminal_retries.thread_id AND j.turn_id = terminal_retries.turn_id
+              AND (j.captured_at_ms < ? OR (j.evidence = 'unmatched' AND ? = 'managed-desktop')))
+      `).run(input.threadId, input.turnId, input.capturedAtMs, input.evidence);
+      return this.#upsertTerminalNotificationJob(input);
+    });
+  }
+
+  #upsertTerminalNotificationJob(
+    input: Omit<TerminalNotificationJob, "expiresAtMs">,
+  ): TerminalNotificationJob {
     const expiresAtMs = input.capturedAtMs + TERMINAL_NOTIFICATION_JOB_TTL_MS;
     this.#database
       .prepare(
@@ -928,15 +982,20 @@ export class SqliteState {
     return terminalNotificationJobFromRow(job);
   }
 
-  listTerminalNotificationJobs(nowMs: number): TerminalNotificationJob[] {
+  listTerminalNotificationJobs(nowMs: number, dueOnly = false): TerminalNotificationJob[] {
     const rows = this.#database
       .prepare(
         `SELECT thread_id, turn_id, captured_at_ms, cwd, evidence, expires_at_ms
          FROM terminal_notification_jobs
          WHERE expires_at_ms > ?
+           AND (? = 0 OR NOT EXISTS (
+             SELECT 1 FROM terminal_retries AS r
+             WHERE r.thread_id = terminal_notification_jobs.thread_id
+               AND r.turn_id = terminal_notification_jobs.turn_id AND r.retry_at_ms > ?
+           ))
          ORDER BY captured_at_ms, thread_id, turn_id`,
       )
-      .all(nowMs) as TerminalNotificationJobRow[];
+      .all(nowMs, Number(dueOnly), nowMs) as TerminalNotificationJobRow[];
     return rows.map(terminalNotificationJobFromRow);
   }
 
@@ -1818,6 +1877,20 @@ export class SqliteState {
     );
   }
 
+  replacePendingWithSummary(clientIds: readonly string[], summary: PendingOutboxInput): void {
+    this.#transaction(() => {
+      const remove = this.#database.prepare(
+        "DELETE FROM outbox WHERE client_id = ? AND target_user_id = ? AND status = 'pending'",
+      );
+      for (const id of clientIds) {
+        if (remove.run(id, summary.targetUserId).changes !== 1) {
+          throw new Error("E_OUTBOX_SUMMARY_STALE");
+        }
+      }
+      this.enqueueOutbox(summary);
+    });
+  }
+
   replacePendingOutboxBody(clientId: string, body: string): OutboxItem {
     if (body.length === 0) throw new Error("pending outbox item requires a body");
     const current = this.#requireOutbox(clientId);
@@ -1838,6 +1911,37 @@ export class SqliteState {
     return row ? outboxItemFromRow(row) : null;
   }
 
+  // Only newly admitted controller messages count. Polls and replayed cursor
+  // pages also update ilink_state.updated_at_ms, even when nobody wrote to us.
+  outboxStats(): OutboxStats {
+    return this.#database.prepare(`
+      WITH latest AS (
+        SELECT (SELECT accepted_at_ms FROM inbound_messages ORDER BY id DESC LIMIT 1) AS at_ms
+      )
+      SELECT (SELECT count(*) FROM outbox WHERE status = 'pending') AS pending,
+             (SELECT min(created_at_ms) FROM outbox WHERE status = 'pending') AS oldestPendingAtMs,
+             at_ms AS lastInboundAtMs,
+             (SELECT count(*) FROM outbox WHERE status = 'confirmed'
+                AND confirmed_at_ms >= latest.at_ms) AS confirmedSinceInbound
+      FROM latest
+    `).get() as OutboxStats;
+  }
+
+  listPendingOutboxHeaders(): Pick<OutboxItem, "clientId" | "createdAtMs" | "targetUserId">[] {
+    return this.#database.prepare(`
+      SELECT client_id AS clientId, created_at_ms AS createdAtMs, target_user_id AS targetUserId
+      FROM outbox WHERE status = 'pending' ORDER BY created_at_ms, rowid
+    `).all() as Pick<OutboxItem, "clientId" | "createdAtMs" | "targetUserId">[];
+  }
+
+  *pendingPayloads(prefix: string): Iterable<string> {
+    for (const row of this.#database.prepare(
+      "SELECT body FROM outbox WHERE status = 'pending' AND substr(body, 1, length(?)) = ?",
+    ).iterate(prefix, prefix)) {
+      yield String(row.body);
+    }
+  }
+
   listPendingOutbox(): OutboxItem[] {
     const rows = this.#database
       .prepare(
@@ -1850,10 +1954,42 @@ export class SqliteState {
     return rows.map(outboxItemFromRow);
   }
 
+  resolveQuotedThread(
+    session: { botId: string; controllerUserId: string },
+    serverMessageId: string,
+    nowMs: number,
+  ): string | null {
+    if (!exactServerMessageId(serverMessageId)) return null;
+    const matches = this.#database.prepare(`
+      SELECT DISTINCT thread_id FROM quote_routes
+      WHERE account_id = ? AND controller_user_id = ? AND server_message_id = ?
+        AND expires_at_ms > ? LIMIT 2
+    `).all(session.botId, session.controllerUserId, serverMessageId, nowMs);
+    return matches.length === 1 ? String(matches[0]!.thread_id) : null;
+  }
+
+  #recordQuoteRoute(item: OutboxItem, serverMessageId: string, confirmedAtMs: number): void {
+    const controller = this.getController();
+    if (!controller || controller.userId !== item.targetUserId) return;
+    const notice = parseDesktopNotificationClientId(item.clientId);
+    const turnId = bridgeFinalTurnId(item.clientId);
+    const dispatch = turnId ? this.getDispatchIntentByTurnId(turnId) : null;
+    const threadId = notice?.replyable ? notice.threadId
+      : dispatch?.status === "accepted" && dispatch.completedAtMs !== null ? dispatch.threadId : undefined;
+    if (!threadId) return;
+    this.#database.prepare(`
+      INSERT INTO quote_routes
+        (client_id, account_id, controller_user_id, server_message_id, thread_id, expires_at_ms)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(item.clientId, controller.accountId, controller.userId, serverMessageId,
+      threadId, confirmedAtMs + TRANSPORT_METADATA_RETENTION_MS);
+  }
+
   confirmOutbox(
     clientId: string,
     confirmedAtMs: number,
     notificationRoute?: NotificationRoute,
+    serverMessageId?: string,
   ): OutboxItem {
     return this.#transaction(() => {
       const current = this.#requireOutbox(clientId);
@@ -1865,7 +2001,12 @@ export class SqliteState {
            WHERE client_id = ? AND status = 'pending'`,
         )
         .run(confirmedAtMs, clientId);
+      this.#database.prepare(
+        "DELETE FROM delivery_failures WHERE client_id = ? OR channel = 1",
+      ).run(clientId);
       if (notificationRoute) this.putNotificationRoute(notificationRoute);
+      const receiptId = exactServerMessageId(serverMessageId);
+      if (receiptId) this.#recordQuoteRoute(current, receiptId, confirmedAtMs);
       const bridgeTurnId = bridgeFinalTurnId(clientId);
       if (bridgeTurnId) {
         this.#database
@@ -2362,6 +2503,8 @@ export class SqliteState {
       "./migrations/014-drop-thread-permission-profiles.sql",
       "./migrations/015-default-thread-permissions.sql",
       "./migrations/016-terminal-notification-jobs.sql",
+      "./migrations/017-bridge-recovery.sql",
+      "./migrations/018-quote-routes.sql",
     ];
     const observed = this.#database.prepare("PRAGMA user_version").get() as
       | { user_version: number }

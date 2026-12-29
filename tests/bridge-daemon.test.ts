@@ -2431,6 +2431,10 @@ test("a recently active Desktop completion is sent after five idle minutes witho
     failLastPart = false;
     daemon = createDaemon();
     await daemon.start();
+    // A restart must not bypass the persisted retry window for part two.
+    assert.equal(sent.length, 1);
+    nowMs += 30_000;
+    await daemon.pollOnce();
     assert.equal(sent.length, 2);
     assert.match(
       sent.map(({ text }) => text).join(""),

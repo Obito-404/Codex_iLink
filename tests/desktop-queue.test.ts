@@ -6,6 +6,8 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { isDesktopQueueDispatch, SqliteState } from "../src/bridge/sqlite-state.ts";
+import { healthIssue } from "../src/bridge/health.ts";
+import { formatDeliveryStatus } from "../src/cli/ilink.ts";
 import type { TurnSubmission } from "../src/codex/codex-runtime.ts";
 import { AppServerRpcError, CodexOutcomeUnknownError } from "../src/codex/protocol.ts";
 import { SqliteTurnLeaseStore } from "../src/coordination/turn-lease.ts";
@@ -174,6 +176,52 @@ for (const pollFirst of [true, false]) {
     assert.equal(f.state.listPendingDesktopNotifications().length, 0);
   });
 }
+
+test("only a matching Desktop turn clears a long handoff warning, without replaying the submission", async (t) => {
+  const f = await fixture(t);
+  const report = () => ({ delivery: {
+    ...f.state.outboxStats(), stages: f.state.recovery.pipelineStats(f.settings.now),
+  } });
+  await f.poll(1);
+  assert.equal(report().delivery.stages.work.awaitingDesktop.count, 1);
+  assert.equal(report().delivery.stages.work.queued.count, 0);
+  f.settings.readThreadId = "other-thread";
+  const turn = f.begin("our-turn");
+  f.settings.now += 300_000;
+  await f.poll();
+  assert.equal(healthIssue(report(), f.settings.now), "queue");
+  assert.match(formatDeliveryStatus(report().delivery), /待电脑确认 1/u);
+  f.settings.readThreadId = threadId;
+  await f.poll();
+  assert.equal(healthIssue(report(), f.settings.now), undefined);
+  assert.equal(report().delivery.stages.work.desktopStarted.count, 1);
+  assert.match(formatDeliveryStatus(report().delivery), /电脑已开始，等待结果 1/u);
+  assert.doesNotMatch(JSON.stringify(report()), /ctx-1|thread-desktop|our-turn|continue this conversation/u);
+  await f.restart();
+  assert.equal(report().delivery.stages.work.desktopStarted.count, 1);
+  assert.equal(f.sent.length, 0);
+  turn.status = "completed";
+  await f.poll();
+  assert.equal(report().delivery.stages.execution.count, 0);
+  assert.equal(f.queued.length, 1);
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(f.deleted, []);
+});
+
+test("st identifies a Desktop handoff and a started task, even for an externally interrupted/null snapshot", async t => {
+  const f = await fixture(t);
+  await f.poll(1);
+  await f.poll(2, "st");
+  assert.match(f.sent.at(-1)?.text ?? "", /待电脑确认/u);
+  f.begin("running");
+  f.settings.now += 6 * 60_000;
+  await f.poll(3, "st");
+  assert.match(f.sent.at(-1)?.text ?? "", /电脑已开始，等待结果/u);
+  assert.doesNotMatch(f.sent.at(-1)?.text ?? "", /待电脑确认|状态：空闲/u);
+  assert.equal(f.queued.length, 1);
+  assert.equal(f.state.countQueuedTurns(), 0);
+  assert.equal(f.deleted.length, 0);
+});
 
 test("lost queue ACK and a restart never replay or reroute consecutive messages", async (t) => {
   const f = await fixture(t);

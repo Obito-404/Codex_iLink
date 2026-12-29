@@ -39,6 +39,15 @@ export function findFinishedDesktopLease(
   return current;
 }
 
+// Observations never authorize a normal completion without its Stop.
+export function hasInterruptedDesktopObservation(transcriptPath, observation) {
+  return hasTerminalRecord(transcriptPath, observation.threadId, {
+    turnId: observation.turnId,
+    createdAtMs: observation.createdAtMs,
+    stopSeenAtMs: null,
+  });
+}
+
 function hasTerminalRecord(transcriptPath, threadId, lease) {
   if (transcriptPath) {
     if (!isTranscriptPathForThread(transcriptPath, threadId)) return false;

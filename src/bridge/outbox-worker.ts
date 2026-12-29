@@ -2,11 +2,14 @@ import {
   SqliteState,
   type NotificationRoute,
   type OutboxItem,
+  type OutboxStats,
 } from "./sqlite-state.ts";
 import type { ILinkSender } from "./bridge.ts";
 import { ILinkError, type ILinkSession } from "../ilink/protocol.ts";
+import type { DeliveryFailure, PipelineStats } from "./recovery-store.ts";
 import { parseDesktopNotificationClientId } from "./desktop-notification-identity.ts";
 import { dispatchOutboxItem } from "./outbox-delivery.ts";
+import { deliveryPriority, planDesktopSummary } from "./notification-backlog.ts";
 import { WECHAT_FINAL_MAX_MESSAGES } from "./wechat-output.ts";
 
 export type OutboxDrainResult = {
@@ -15,7 +18,30 @@ export type OutboxDrainResult = {
   failed: number;
 };
 
+export type DeliveryStatus = OutboxStats & { failure?: DeliveryFailure; stages?: PipelineStats };
+
+const MAX_RETRY_DELAY_MS = 15 * 60_000;
+function nextDelay(previous: DeliveryFailure | undefined): number {
+  return previous
+    ? Math.min((previous.retryAtMs - previous.atMs) * 2, MAX_RETRY_DELAY_MS)
+    : 30_000;
+}
+
+// The control pipe must never receive a raw error, client ID or server text.
+function deliveryFailure(error: unknown, atMs: number, delay: number): DeliveryFailure {
+  const timing = { atMs, retryAtMs: atMs + delay };
+  if (!(error instanceof ILinkError)) return { ...timing, kind: "other" };
+  return {
+    ...timing,
+    kind: error.kind,
+    ...(Number.isSafeInteger(error.ret) ? { ret: error.ret! } : {}),
+    ...(Number.isSafeInteger(error.errcode) ? { errcode: error.errcode! } : {}),
+    ...(Number.isSafeInteger(error.httpStatus) ? { httpStatus: error.httpStatus! } : {}),
+  };
+}
+
 export type OutboxWorkerOptions = {
+  deferNotifications?: () => boolean;
   ilink: ILinkSender;
   maxAttempts?: number;
   now: () => number;
@@ -39,7 +65,11 @@ export type OutboxWorkerOptions = {
 
 /** Replays durable pending sends with one stable iLink client_id. */
 export class OutboxWorker {
-  readonly #deferred = new Map<string, { nextAt: number; delay: number }>();
+  readonly #deferred: Map<string, DeliveryFailure>;
+  readonly #deferNotifications: OutboxWorkerOptions["deferNotifications"];
+  #channelBackoff: DeliveryFailure | undefined;
+  #inputVersion = 0;
+  #checkBacklog = true;
   readonly #ilink: ILinkSender;
   readonly #maxAttempts: number;
   readonly #now: () => number;
@@ -54,6 +84,7 @@ export class OutboxWorker {
   #rescan = false;
 
   constructor(options: OutboxWorkerOptions) {
+    this.#deferNotifications = options.deferNotifications;
     this.#ilink = options.ilink;
     this.#maxAttempts = options.maxAttempts ?? 3;
     this.#now = options.now;
@@ -64,6 +95,10 @@ export class OutboxWorker {
     this.#session = options.session;
     this.#sleep = options.sleep ?? abortableSleep;
     this.#state = options.state;
+    const saved = this.#state.recovery.deliveryFailures();
+    this.#deferred = saved.deferred;
+    this.#channelBackoff = saved.channelBackoff;
+    if (this.#deferred.size) this.#onDeliveryHealth?.(false);
     if (!Number.isSafeInteger(this.#maxAttempts) || this.#maxAttempts < 1) {
       throw new Error("E_OUTBOX_ATTEMPTS");
     }
@@ -82,6 +117,18 @@ export class OutboxWorker {
     await this.#draining?.catch(() => undefined);
   }
 
+  status(): DeliveryStatus {
+    const stages = this.#state.recovery.pipelineStats(this.#now());
+    if (this.#channelBackoff && this.#channelBackoff.retryAtMs > this.#now()) {
+      return { ...this.#state.outboxStats(), stages, failure: this.#channelBackoff };
+    }
+    let failure: DeliveryFailure | undefined;
+    for (const item of this.#deferred.values()) {
+      if (!failure || item.atMs > failure.atMs) failure = item;
+    }
+    return { ...this.#state.outboxStats(), stages, ...(failure ? { failure } : {}) };
+  }
+
   /** A message may have been committed after the current snapshot was read. */
   wake(signal?: AbortSignal): void {
     if (this.#draining) {
@@ -94,6 +141,10 @@ export class OutboxWorker {
   /** Allows one new bounded retry cycle after genuine controller activity. */
   resetDeferred(): number {
     const count = this.#deferred.size;
+    if (count) this.#state.recovery.resetDelivery();
+    this.#inputVersion++;
+    this.#checkBacklog = true;
+    this.#channelBackoff = undefined;
     this.#deferred.clear();
     return count;
   }
@@ -107,18 +158,52 @@ export class OutboxWorker {
     return result;
   }
 
+  #snapshot(holdNotifications: boolean) {
+    let items = this.#state.listPendingOutboxHeaders();
+    if (this.#checkBacklog && !holdNotifications) {
+      const { lastInboundAtMs } = this.#state.outboxStats();
+      const context = this.#state.getILinkState(this.#session.botId)?.contextToken;
+      if (lastInboundAtMs !== null && context && items.length > 1) {
+        const plan = planDesktopSummary(
+          items, lastInboundAtMs, this.#session.controllerUserId, context, this.#now(),
+        );
+        if (plan) {
+          this.#state.replacePendingWithSummary(plan.clientIds, plan.summary);
+          for (const id of plan.clientIds) this.#deferred.delete(id);
+          items = this.#state.listPendingOutboxHeaders();
+        }
+      }
+      this.#checkBacklog = false;
+    }
+    const pending = items.map((item) => ({
+      item, priority: deliveryPriority(item.clientId),
+    }));
+    // Stable sort preserves creation order and multipart order within a class.
+    return pending.sort((a, b) => a.priority - b.priority);
+  }
+
   async #sendSnapshot(result: OutboxDrainResult, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const inputVersion = this.#inputVersion;
+    if (this.#channelBackoff && this.#channelBackoff.retryAtMs > this.#now()) {
+      result.deferred += this.#state.outboxStats().pending;
+      return;
+    }
+    // A reply can be in flight when dispatch finishes. A held snapshot
+    // must never continue into the still-uncompacted notification backlog.
+    const holdNotifications = this.#deferNotifications?.() ?? false;
+    const pending = this.#snapshot(holdNotifications);
     const blockedGroups = new Set<string>();
-    for (const item of this.#state.listPendingOutbox()) {
+    let refused = false;
+    messages: for (const [index, { item, priority }] of pending.entries()) {
       if (signal?.aborted) throw signal.reason;
+      if (inputVersion !== this.#inputVersion || (priority > 0 && holdNotifications)) {
+        result.deferred += pending.length - index;
+        return;
+      }
       const group = orderedDeliveryGroup(item.clientId);
-      const contextToken =
-        item.contextToken ||
-        this.#state.getILinkState(this.#session.botId)?.contextToken;
       if (
-        item.body === null ||
-        !contextToken ||
-        (this.#deferred.get(item.clientId)?.nextAt ?? 0) > this.#now() ||
+        (this.#deferred.get(item.clientId)?.retryAtMs ?? 0) > this.#now() ||
         (group !== null && blockedGroups.has(group))
       ) {
         if (group !== null) blockedGroups.add(group);
@@ -126,14 +211,24 @@ export class OutboxWorker {
         continue;
       }
 
-      let confirmed = false;
+      let lastError: unknown;
       for (let attempt = 1; attempt <= this.#maxAttempts; attempt += 1) {
+        if (inputVersion !== this.#inputVersion) {
+          result.deferred += pending.length - index;
+          return;
+        }
         try {
           const current = this.#state.getOutbox(item.clientId);
           if (!current || current.status === "confirmed") {
             this.#deferred.delete(item.clientId);
-            confirmed = true;
-            break;
+            continue messages;
+          }
+          const contextToken = current.contextToken ||
+            this.#state.getILinkState(this.#session.botId)?.contextToken;
+          if (!contextToken || current.body === null) {
+            if (group !== null) blockedGroups.add(group);
+            result.deferred += 1;
+            continue messages;
           }
           const dispatched = await dispatchOutboxItem({
             contextToken,
@@ -149,35 +244,54 @@ export class OutboxWorker {
           const confirmedAtMs = this.#now();
           const route =
             this.#routeOnConfirmed?.(dispatched, confirmedAtMs) ?? undefined;
-          this.#state.confirmOutbox(item.clientId, confirmedAtMs, route);
+          this.#state.confirmOutbox(item.clientId, confirmedAtMs, route, dispatched.serverMessageId);
+          this.#channelBackoff = undefined;
+          refused = false;
           this.#deferred.delete(item.clientId);
           try {
             this.#onConfirmed?.(dispatched, confirmedAtMs);
+            this.#onDeliveryHealth?.(this.#deferred.size === 0);
           } catch {
             // Delivery is already accepted and must never be retried merely
             // because an optional local post-confirmation hook failed.
           }
           result.confirmed += 1;
-          confirmed = true;
-          break;
+          continue messages;
         } catch (error) {
           if (signal?.aborted) throw error;
+          lastError = error;
           if (error instanceof ILinkError && error.kind === "auth-expired") {
             throw error;
           }
+          if (error instanceof ILinkError && error.kind === "send-refused") break;
           if (attempt < this.#maxAttempts) {
             await this.#sleep(250 * 2 ** (attempt - 1), signal);
           }
         }
       }
-      this.#onDeliveryHealth?.(confirmed);
-      if (!confirmed) {
-        const previous = this.#deferred.get(item.clientId);
-        const delay = previous ? Math.min(previous.delay * 2, 15 * 60_000) : 30_000;
-        this.#deferred.set(item.clientId, { delay, nextAt: this.#now() + delay });
-        if (group !== null) blockedGroups.add(group);
-        result.failed += 1;
+      if (inputVersion !== this.#inputVersion) {
+        result.deferred += pending.length - index;
+        return;
       }
+      const previous = this.#deferred.get(item.clientId);
+      const failure = deliveryFailure(lastError, this.#now(), nextDelay(previous));
+      const channel = refused && failure.kind === "send-refused"
+        ? deliveryFailure(lastError, failure.atMs, nextDelay(this.#channelBackoff))
+        : undefined;
+      if (!this.#state.recovery.recordFailure(item.clientId, failure, channel)) continue;
+      this.#deferred.set(item.clientId, failure);
+      if (group !== null) blockedGroups.add(group);
+      result.failed += 1;
+      // One refusal may be specific to the payload. Two independent
+      // refusals in a row are enough to back off the shared channel.
+      if (channel) {
+        this.#channelBackoff = channel;
+        result.deferred += pending.length - index - 1;
+        this.#onDeliveryHealth?.(false);
+        return;
+      }
+      refused = failure.kind === "send-refused";
+      this.#onDeliveryHealth?.(this.#deferred.size === 0);
     }
   }
 }

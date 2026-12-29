@@ -12,7 +12,8 @@ export type ILinkErrorKind =
   | "cancelled"
   | "delivery-unknown"
   | "http"
-  | "invalid-response";
+  | "invalid-response"
+  | "send-refused";
 
 export class ILinkError extends Error {
   readonly clientId: string | undefined;
@@ -130,6 +131,7 @@ export type WireVideoItem = {
 
 export type WireRefMessage = {
   message_item?: WireMessageItem;
+  svr_id?: number | string;
   title?: string;
 };
 
@@ -138,7 +140,7 @@ export type WireMessageItem = {
   file_item?: WireFileItem;
   image_item?: WireImageItem;
   is_completed?: boolean;
-  msg_id?: string;
+  msg_id?: number | string;
   ref_msg?: WireRefMessage;
   text_item?: { text?: string };
   type?: number;
@@ -180,6 +182,7 @@ export type GetUpdatesResult =
 export type SendTextResult = {
   accepted: true;
   clientId: string;
+  serverMessageId?: string;
 };
 
 export type SendMessageResult = SendTextResult;

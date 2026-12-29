@@ -249,7 +249,7 @@ function formatDesktopNotification(
   } else {
     result.push(
       "",
-      "只有一条可回复的通知时，30 分钟内直接回复即可继续原会话。有多条时，请先选会话。",
+      "长按选「引用」即可回复此任务。若仅有一条通知且未选定其他会话，30 分钟内直接回复即可继续原会话。",
     );
   }
   return result.join("\n");

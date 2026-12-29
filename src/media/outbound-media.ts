@@ -18,7 +18,7 @@ import { win32 } from "node:path";
 
 export const OUTBOUND_MEDIA_MAX_BYTES = 100 * 1024 * 1024;
 
-const OUTBOUND_PAYLOAD_PREFIX = "\u001ecodex-ilink-outbound:";
+export const OUTBOUND_PAYLOAD_PREFIX = "\u001ecodex-ilink-outbound:";
 const OUTBOUND_SNAPSHOT_NAME =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}-([0-9a-f]{64})(?:\.[^.\\]+)?$/iu;
 

@@ -40,7 +40,7 @@ export async function dispatchOutboxItem(input: {
   session: ILinkSession;
   signal?: AbortSignal;
   state: SqliteState;
-}): Promise<OutboxItem> {
+}): Promise<OutboxItem & { serverMessageId?: string }> {
   if (input.item.body === null) throw new Error("pending outbox item has no body");
   let item = input.item;
   let payload = parseOutboundPayload(input.item.body);
@@ -92,8 +92,9 @@ export async function dispatchOutboxItem(input: {
     }
     payload = prepared;
   }
+  let receipt: SendMessageResult;
   if (payload.type === "text") {
-    await input.ilink.sendText({
+    receipt = await input.ilink.sendText({
       clientId: item.clientId,
       contextToken: input.contextToken,
       session: input.session,
@@ -102,7 +103,7 @@ export async function dispatchOutboxItem(input: {
     });
   } else {
     if (!input.ilink.sendMedia) throw new Error("E_OUTBOUND_MEDIA_UNSUPPORTED");
-    await input.ilink.sendMedia({
+    receipt = await input.ilink.sendMedia({
       clientId: item.clientId,
       contextToken: input.contextToken,
       media: payload,
@@ -110,5 +111,5 @@ export async function dispatchOutboxItem(input: {
       ...(input.signal ? { signal: input.signal } : {}),
     });
   }
-  return item;
+  return receipt.serverMessageId ? { ...item, serverMessageId: receipt.serverMessageId } : item;
 }

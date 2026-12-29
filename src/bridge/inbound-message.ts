@@ -1,3 +1,4 @@
+import { quotedMessageId } from "../ilink/message-id.ts";
 import {
   WireMessageItemType,
   type WireCdnMedia,
@@ -17,6 +18,7 @@ export type ParsedControllerMessage =
       kind: "text";
       mediaCandidates?: readonly InboundMediaCandidate[];
       messageId: string;
+      quotedMessageId?: string | null;
       receivedAtMs: number;
       text: string;
     }
@@ -122,8 +124,10 @@ export function parseControllerMessage(
 
   if (!text && mediaCandidates.length === 0) return { kind: "ignored" };
 
+  const quote = quotedMessageId(message.item_list ?? []);
   return {
     contextToken: message.context_token,
+    ...(quote !== undefined ? { quotedMessageId: quote } : {}),
     ...(hasUnsupportedMedia ? { hasUnsupportedMedia: true } : {}),
     kind: "text",
     ...(mediaCandidates.length > 0 ? { mediaCandidates } : {}),

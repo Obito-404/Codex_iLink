@@ -10,6 +10,7 @@ import { SqliteState } from "../src/bridge/sqlite-state.ts";
 import { SqliteTurnLeaseStore } from "../src/coordination/turn-lease.ts";
 import { BridgeDaemon, type BridgeDaemonOptions } from "../src/daemon/bridge-daemon.ts";
 import { BackgroundWorker } from "../src/daemon/background-worker.ts";
+import { ILinkError } from "../src/ilink/protocol.ts";
 
 function gate() {
   let open!: () => void;
@@ -82,6 +83,103 @@ function fixture(t: TestContext, messages: string[]) {
   });
   return { abort, daemon, options, sent, state };
 }
+
+test("a slow media batch exposes st before downloads finish, holding the cursor and deduplicating replay", async (t) => {
+  const { daemon, options, sent, state } = fixture(t, []);
+  const blocked = gate();
+  let downloads = 0;
+  const image = (id: number) => ({
+    context_token: "media-" + id, from_user_id: "controller", message_id: id,
+    item_list: [{ type: 2, image_item: { media: {
+      full_url: "https://novac2c.cdn.weixin.qq.com/c2c/private-image",
+    } } }],
+  });
+  const st = {
+    context_token: "query", from_user_id: "controller", message_id: 4,
+    item_list: [{ type: 1, text_item: { text: "st" } }],
+  };
+  options.ilink.getUpdates = async () => ({
+    cursor: "after", kind: "updates", messages: [image(1), image(2), image(3), st, st],
+  });
+  options.media = {
+    async cleanup() {},
+    async prune() { return 0; },
+    async resolve() {
+      downloads++;
+      await blocked.wait;
+      throw new Error("fake download error");
+    },
+  };
+  await daemon.start();
+  const abort = new AbortController();
+  const accepting = daemon.pollOnce(abort.signal);
+  try {
+    await until(() => sent.length > 0);
+    assert.deepEqual(sent, ["query"]);
+    assert.equal(downloads, 2);
+    assert.equal(state.getILinkState("bot")?.cursor, "");
+    assert.equal(state.listInboundMessages().length, 1);
+    assert.doesNotMatch(JSON.stringify(state.listInboundMessages()), /private-image/u);
+  } finally {
+    abort.abort(new Error("stop during download"));
+    blocked.open();
+    await assert.rejects(accepting, /stop during download/u);
+  }
+  assert.equal((await daemon.pollOnce()).accepted, 3);
+  await until(() => sent.length === 4);
+  assert.deepEqual(sent, ["query", "media-1", "media-2", "media-3"]);
+  assert.equal(state.getILinkState("bot")?.cursor, "after");
+  assert.equal((await daemon.pollOnce()).accepted, 0);
+  assert.equal(downloads, 5);
+});
+
+test("a new st wins over a refused snapshot even if the previous send finishes during dispatch", async (t) => {
+  const { daemon, options, state } = fixture(t, ["st"]);
+  const releaseSend = gate();
+  const releaseInbox = gate();
+  const sent: string[] = [];
+  let firstAttempt = true;
+  let pauseDispatch = false;
+  let processing = false;
+  for (let i = 0; i < 3; i++) {
+    state.enqueueOutbox({
+      body: "missed-" + i, clientId: "codex-ilink:desktop:t:task-" + i + ":final",
+      contextToken: "old", createdAtMs: Date.now(), targetUserId: "controller",
+    });
+  }
+  options.hookReceiver.drainSpool = async () => {
+    if (pauseDispatch) {
+      processing = true;
+      await releaseInbox.wait;
+    }
+    return 0;
+  };
+  options.ilink.sendText = async ({ clientId }) => {
+    if (firstAttempt) {
+      firstAttempt = false;
+      await releaseSend.wait;
+      throw new ILinkError({ kind: "send-refused", ret: -2, message: "no" });
+    }
+    sent.push(clientId);
+    return { accepted: true, clientId };
+  };
+  try {
+    await daemon.start();
+    await until(() => !firstAttempt);
+    pauseDispatch = true;
+    await daemon.pollOnce();
+    await until(() => processing);
+    releaseSend.open();
+    await delay(50);
+    assert.deepEqual(sent, []);
+  } finally {
+    releaseInbox.open();
+    releaseSend.open();
+  }
+  await until(() => sent.length === 4);
+  assert.equal(sent[0], "codex-ilink:inbound:bot:1:reply");
+  assert.equal(daemon.deliveryStatus()?.pending, 0);
+});
 
 test("intake and command processing continue during a slow WeChat send", { timeout: 6_000 }, async (t) => {
   const { daemon, options, sent, state } = fixture(t, ["help", "help", "help"]);

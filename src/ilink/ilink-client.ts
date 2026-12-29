@@ -1,5 +1,6 @@
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { exactServerMessageId } from "./message-id.ts";
 
 import {
   ILINK_APP_CLIENT_VERSION,
@@ -253,9 +254,16 @@ export class ILinkClient {
   }): Promise<GetUpdatesResult> {
     this.#assertSessionActive("getUpdates", input.session);
     const requestSignal = createRequestSignal(input.signal, input.timeoutMs ?? 35_000);
-    let response: Response;
+    let body: {
+      errcode?: number;
+      errmsg?: string;
+      get_updates_buf?: string;
+      longpolling_timeout_ms?: number;
+      msgs?: WireWeixinMessage[];
+      ret?: number;
+    };
     try {
-      response = await this.#fetch(
+      const response = await this.#fetch(
         endpointUrl(input.session.baseUrl, "ilink/bot/getupdates"),
         {
           body: JSON.stringify({
@@ -267,6 +275,8 @@ export class ILinkClient {
           signal: requestSignal.signal,
         },
       );
+      assertHttpSuccess("getUpdates", response);
+      body = await readMessageResponse("getUpdates", response);
     } catch (error) {
       if (requestSignal.didTimeout()) {
         return { cursor: input.cursor, kind: "timeout" };
@@ -282,15 +292,6 @@ export class ILinkClient {
     } finally {
       requestSignal.cleanup();
     }
-    assertHttpSuccess("getUpdates", response);
-    const body = (await readGetUpdatesResponse(response)) as {
-      errcode?: number;
-      errmsg?: string;
-      get_updates_buf?: string;
-      longpolling_timeout_ms?: number;
-      msgs?: WireWeixinMessage[];
-      ret?: number;
-    };
     this.#assertApiSuccess("getUpdates", body, input.session);
     return {
       cursor: body.get_updates_buf || input.cursor,
@@ -318,9 +319,8 @@ export class ILinkClient {
   ): Promise<void> {
     this.#assertSessionActive(operation, input.session);
     const requestSignal = createRequestSignal(input.signal, input.timeoutMs ?? 10_000);
-    let response: Response;
     try {
-      response = await this.#fetch(
+      const response = await this.#fetch(
         endpointUrl(input.session.baseUrl, `ilink/bot/msg/${endpoint}`),
         {
           body: JSON.stringify({ base_info: buildBaseInfo() }),
@@ -329,12 +329,12 @@ export class ILinkClient {
           signal: requestSignal.signal,
         },
       );
+      assertHttpSuccess(operation, response);
+      const body = await readResponseObject(operation, response);
+      this.#assertApiSuccess(operation, body, input.session);
     } finally {
       requestSignal.cleanup();
     }
-    assertHttpSuccess(operation, response);
-    const body = await readResponseObject(operation, response);
-    this.#assertApiSuccess(operation, body, input.session);
   }
 
   async sendTyping(input: SendTypingInput): Promise<boolean> {
@@ -642,9 +642,8 @@ export class ILinkClient {
   }): Promise<SendMessageResult> {
     this.#assertSessionActive(input.operation, input.session);
     const requestSignal = createRequestSignal(input.signal, input.timeoutMs ?? 15_000);
-    let response: Response;
     try {
-      response = await this.#fetch(
+      const response = await this.#fetch(
         endpointUrl(input.session.baseUrl, "ilink/bot/sendmessage"),
         {
           body: JSON.stringify({
@@ -664,20 +663,19 @@ export class ILinkClient {
           signal: requestSignal.signal,
         },
       );
+      assertHttpSuccess(input.operation, response);
+      // A response can stall after headers. Keep the request deadline in
+      // effect until the acknowledgement body has been read as well.
+      const body = await readMessageResponse(input.operation, response);
+      this.#assertApiSuccess(input.operation, body, input.session);
+      const serverMessageId = exactServerMessageId(body.message_id);
+      return { accepted: true, clientId: input.clientId, ...(serverMessageId ? { serverMessageId } : {}) };
     } catch (error) {
+      if (error instanceof ILinkError && error.kind !== "invalid-response") throw error;
       throw deliveryUnknown(input.clientId, error);
     } finally {
       requestSignal.cleanup();
     }
-    assertHttpSuccess(input.operation, response);
-    let body: { errcode?: number; errmsg?: string; ret?: number };
-    try {
-      body = (await response.json()) as typeof body;
-    } catch (error) {
-      throw deliveryUnknown(input.clientId, error);
-    }
-    this.#assertApiSuccess(input.operation, body, input.session);
-    return { accepted: true, clientId: input.clientId };
   }
 
   authPausedUntil(session: Pick<ILinkSession, "botId">): number | null {
@@ -817,7 +815,14 @@ function assertApiSuccess(
   body: { errcode?: number; errmsg?: string; ret?: number },
 ): void {
   if ((body.ret ?? 0) === 0 && (body.errcode ?? 0) === 0) return;
-  const kind = body.ret === -14 || body.errcode === -14 ? "auth-expired" : "api";
+  // -2 on sendmessage is an explicit refusal. It does not say why, and
+  // the same code on an upload or another endpoint has different scope.
+  const kind = body.ret === -14 || body.errcode === -14
+    ? "auth-expired"
+    : (operation === "sendText" || operation === "sendMedia") &&
+        (body.ret === -2 || body.errcode === -2)
+      ? "send-refused"
+      : "api";
   throw new ILinkError({
     ...(body.errcode !== undefined ? { errcode: body.errcode } : {}),
     kind,
@@ -872,7 +877,8 @@ async function readResponseObject(
   throw invalidResponse(operation);
 }
 
-async function readGetUpdatesResponse(
+async function readMessageResponse(
+  operation: "getUpdates" | "sendText" | "sendMedia",
   response: Response,
 ): Promise<Record<string, unknown>> {
   let raw: string;
@@ -882,7 +888,7 @@ async function readGetUpdatesResponse(
     throw new ILinkError({
       cause,
       kind: "invalid-response",
-      message: "getUpdates returned an unreadable response",
+      message: `${operation} returned an unreadable response`,
     });
   }
   try {
@@ -897,7 +903,7 @@ async function readGetUpdatesResponse(
     ) => unknown;
     const value = parseWithSource(raw, (key, parsed, context) => {
       if (
-        key === "message_id" &&
+        (key === "message_id" || key === "msg_id" || key === "svr_id") &&
         typeof parsed === "number" &&
         !Number.isSafeInteger(parsed) &&
         /^\d+$/u.test(context.source)
@@ -911,10 +917,10 @@ async function readGetUpdatesResponse(
     throw new ILinkError({
       cause,
       kind: "invalid-response",
-      message: "getUpdates returned invalid JSON",
+      message: `${operation} returned invalid JSON`,
     });
   }
-  throw invalidResponse("getUpdates");
+  throw invalidResponse(operation);
 }
 
 function buildPostHeaders(token?: string): Record<string, string> {

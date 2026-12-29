@@ -58,7 +58,7 @@ export class BridgeInbox {
   async acceptBatch(input: {
     cursor: string;
     messages: readonly WireWeixinMessage[];
-  }, signal: AbortSignal): Promise<number> {
+  }, signal: AbortSignal, onQueriesReady?: () => void): Promise<number> {
     signal.throwIfAborted();
     const parsed = input.messages.map((message) =>
       parseControllerMessage(message, this.#session.controllerUserId),
@@ -70,31 +70,72 @@ export class BridgeInbox {
       ),
       controllerUserId: this.#session.controllerUserId,
     });
-    const acceptedCandidates: InboundMessageInput[] = [];
+    const fresh: Exclude<ParsedControllerMessage, { kind: "ignored" }>[] = [];
     for (const message of parsed) {
-      if (message.kind === "ignored") continue;
-      let body = serializeDurableInboundFailure("unsupported-media");
-      if (!knownMessageIds.has(message.messageId)) {
-        body = await this.#prepareInboundMessage(message, signal);
-        signal.throwIfAborted();
-        knownMessageIds.add(message.messageId);
-      }
-      acceptedCandidates.push({
-        body,
-        contextToken: message.contextToken,
-        messageId: message.messageId,
-        receivedAtMs:
-          message.kind === "text" ? message.receivedAtMs : this.#now(),
-      });
+      if (message.kind === "ignored" || knownMessageIds.has(message.messageId)) continue;
+      fresh.push(message);
+      knownMessageIds.add(message.messageId);
     }
+    // During slow downloads, only explicit st/help may pass plain media.
+    // Never pass task text, routing, approvals or a sequence. Keep the old
+    // cursor until the whole batch is durable so cancellation is replayable.
+    const early: InboundMessageInput[] = [];
+    let hasDownload = false;
+    if (onQueriesReady && this.#media) {
+      for (const message of fresh) {
+        if (message.kind !== "text") break;
+        const intent = parseInboundText(message.text);
+        if (intent.kind === "status" || intent.kind === "help") {
+          early.push({
+            body: serializeDurableTurnInput({
+              version: 1, text: message.text, attachments: [], ...quoteFields(message),
+            }),
+            contextToken: message.contextToken, messageId: message.messageId,
+            receivedAtMs: message.receivedAtMs,
+          });
+        } else if (intent.kind === "message" &&
+            message.mediaCandidates?.some((item) => item.status === "downloadable")) {
+          hasDownload = true;
+        } else break;
+      }
+    }
+    const preaccepted = new Map<string, InboundMessageInput>();
+    if (hasDownload && early.length && onQueriesReady) {
+      const result = this.#state.acceptInboundBatch({
+        accountId: this.#session.botId, controllerUserId: this.#session.controllerUserId,
+        messages: early, nextCursor: null, updatedAtMs: this.#now(),
+      });
+      const ids = new Set(result.acceptedMessageIds);
+      for (const message of early) {
+        if (ids.has(message.messageId)) preaccepted.set(message.messageId, message);
+      }
+      if (preaccepted.size) onQueriesReady();
+    }
+
+    // Limit simultaneous file buffers. Admission still uses wire order.
+    const acceptedCandidates: InboundMessageInput[] = [];
+    for (let start = 0; start < fresh.length; start += 2) {
+      const pair = await Promise.all(fresh.slice(start, start + 2).map(async (message) =>
+        preaccepted.get(message.messageId) ?? {
+          body: await this.#prepareInboundMessage(message, signal),
+          contextToken: message.contextToken,
+          messageId: message.messageId,
+          receivedAtMs: message.kind === "text" ? message.receivedAtMs : this.#now(),
+        },
+      ));
+      signal.throwIfAborted();
+      acceptedCandidates.push(...pair);
+    }
+    signal.throwIfAborted();
     const accepted = this.#state.acceptInboundBatch({
       accountId: this.#session.botId,
       controllerUserId: this.#session.controllerUserId,
       messages: acceptedCandidates,
       nextCursor: input.cursor,
+      preaccepted: new Set(preaccepted.keys()),
       updatedAtMs: this.#now(),
     });
-    return accepted.acceptedMessageIds.length;
+    return preaccepted.size + accepted.acceptedMessageIds.length;
   }
 
   pending(): InboundMessage[] {
@@ -166,6 +207,7 @@ export class BridgeInbox {
     if (intent.kind !== "message") {
       const turnInput: DurableTurnInput = {
         attachments: [],
+        ...quoteFields(message),
         text: message.text,
         version: 1,
       };
@@ -210,6 +252,7 @@ export class BridgeInbox {
 
     const turnInput: DurableTurnInput = {
       attachments,
+      ...quoteFields(message),
       text: message.text,
       version: 1,
     };
@@ -219,6 +262,10 @@ export class BridgeInbox {
       return fail("invalid-media");
     }
   }
+}
+
+function quoteFields(message: Extract<ParsedControllerMessage, { kind: "text" }>) {
+  return message.quotedMessageId === undefined ? {} : { quotedMessageId: message.quotedMessageId };
 }
 
 function inboundMediaFailureCode(error: unknown): DurableInboundFailureCode {

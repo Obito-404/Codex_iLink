@@ -95,7 +95,7 @@ try {
     const reopened = new SqliteState(path);
     assert.deepEqual(reopened.storageDiagnostics(), {
       journalMode: "wal",
-      schemaVersion: 16,
+      schemaVersion: 18,
       synchronous: "full",
     });
     assert.deepEqual(reopened.listQueuedTurns(), [
@@ -222,7 +222,7 @@ test("schema v11 attachment intents migrate as untrusted legacy paths", () => {
     database.close();
 
     migrated = new SqliteState(path);
-    assert.equal(migrated.storageDiagnostics().schemaVersion, 16);
+    assert.equal(migrated.storageDiagnostics().schemaVersion, 18);
     assert.equal(
       migrated.listOutboundAttachmentIntents("legacy-turn")[0]
         ?.snapshotProvenance,
@@ -298,7 +298,7 @@ test("schema v13 adds bounded transport indexes without losing state", () => {
     database.close();
 
     state = new SqliteState(path);
-    assert.equal(state.storageDiagnostics().schemaVersion, 16);
+    assert.equal(state.storageDiagnostics().schemaVersion, 18);
     assert.equal(state.listInboundMessages()[0]?.messageId, "message-index");
     state.close();
     state = null;
@@ -707,7 +707,7 @@ test("controller identity and database configuration survive reopening", () => {
     const first = new SqliteState(path);
     assert.deepEqual(first.storageDiagnostics(), {
       journalMode: "wal",
-      schemaVersion: 16,
+      schemaVersion: 18,
       synchronous: "full",
     });
     assert.deepEqual(
@@ -772,7 +772,7 @@ test("schema v14 removes legacy local permission profiles", () => {
     database.close();
 
     migrated = new SqliteState(path);
-    assert.equal(migrated.storageDiagnostics().schemaVersion, 16);
+    assert.equal(migrated.storageDiagnostics().schemaVersion, 18);
     migrated.close();
     migrated = null;
 
@@ -841,8 +841,8 @@ test("inbound messages and the polling cursor commit together with deduplication
         messages: [
           {
             body: "duplicate must not replace original",
-            contextToken: "context-2",
-            messageId: "1002",
+            contextToken: "context-1",
+            messageId: "1001",
             receivedAtMs: 13,
           },
         ],
@@ -857,6 +857,7 @@ test("inbound messages and the polling cursor commit together with deduplication
       cursor: "cursor-2",
       updatedAtMs: 14,
     });
+    assert.equal(state.outboxStats().lastInboundAtMs, 12);
     assert.deepEqual(
       state.listInboundMessages().map(({ body, messageId }) => ({ body, messageId })),
       [
@@ -2387,7 +2388,7 @@ test("schema v6 deletes legacy plain-text scheduler payloads", () => {
     database.close();
 
     state = new SqliteState(path);
-    assert.equal(state.storageDiagnostics().schemaVersion, 16);
+    assert.equal(state.storageDiagnostics().schemaVersion, 18);
     assert.deepEqual(state.listQueuedTurns(), []);
     assert.equal(state.getDispatchIntent("legacy-operation"), null);
     assert.equal(state.countActiveDispatches(), 0);
@@ -2549,7 +2550,7 @@ test("schema v15 keeps legacy permission defaults inert", () => {
     database.close();
 
     reopened = new SqliteState(path);
-    assert.equal(reopened.storageDiagnostics().schemaVersion, 16);
+    assert.equal(reopened.storageDiagnostics().schemaVersion, 18);
     reopened.resetUserTimingSettings(1_000);
     reopened.close();
     reopened = null;

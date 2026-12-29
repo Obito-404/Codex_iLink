@@ -1,4 +1,5 @@
 import { win32 } from "node:path";
+import { exactServerMessageId } from "../ilink/message-id.ts";
 
 export type DurableTurnAttachment = {
   kind: "file" | "image" | "video";
@@ -8,6 +9,7 @@ export type DurableTurnAttachment = {
 
 export type DurableTurnInput = {
   attachments: DurableTurnAttachment[];
+  quotedMessageId?: string | null;
   text: string;
   version: 1;
   writerWaitUntilMs?: number;
@@ -79,6 +81,10 @@ function assertDurableTurnInput(value: unknown): asserts value is DurableTurnInp
     throw invalidTurnInput();
   }
   if (!Array.isArray(value.attachments)) throw invalidTurnInput();
+  if (value.quotedMessageId !== undefined && value.quotedMessageId !== null &&
+      (typeof value.quotedMessageId !== "string" || !exactServerMessageId(value.quotedMessageId))) {
+    throw invalidTurnInput();
+  }
   if (value.writerWaitUntilMs !== undefined &&
       (typeof value.writerWaitUntilMs !== "number" ||
         !Number.isSafeInteger(value.writerWaitUntilMs) || value.writerWaitUntilMs < 0)) {

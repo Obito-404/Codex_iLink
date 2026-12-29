@@ -910,6 +910,44 @@ test("sendText clears a failed flight so the same clientId can retry", async () 
   assert.equal(fetchCalls, 2);
 });
 
+test("only sendmessage classifies -2 as a delivery refusal, without pausing intake", async () => {
+  for (const body of [{ ret: -2 }, { errcode: -2 }]) {
+    const client = new ILinkClient({ fetch: async () => Response.json(body) });
+    const session = {
+      baseUrl: "https://ilink.example/", botId: "bot",
+      botToken: "secret", controllerUserId: "controller",
+    };
+    await assert.rejects(
+      client.sendText({ session, clientId: "id", contextToken: "ctx", text: "hello" }),
+      { kind: "send-refused" },
+    );
+    assert.equal(client.authPausedUntil(session), null);
+    await assert.rejects(client.getUpdates({ session, cursor: "" }), { kind: "api" });
+  }
+});
+
+test("send, startup and polling deadlines include the response body after HTTP headers", { timeout: 2_000 }, async () => {
+  const client = new ILinkClient({
+    fetch: async (_, init) => new Response(new ReadableStream({
+      start(controller) {
+        init?.signal?.addEventListener("abort", () => controller.error(new Error("timeout")));
+      },
+    })),
+  });
+  const session = {
+    baseUrl: "https://ilink.example/", botId: "bot",
+    botToken: "secret", controllerUserId: "controller",
+  };
+  await assert.rejects(client.sendText({
+    session, clientId: "keep-id", contextToken: "ctx", text: "hello", timeoutMs: 10,
+  }), { kind: "delivery-unknown", clientId: "keep-id" });
+  await assert.rejects(client.notifyStart({ session, timeoutMs: 10 }), { kind: "invalid-response" });
+  assert.deepEqual(
+    await client.getUpdates({ session, cursor: "original", timeoutMs: 10 }),
+    { kind: "timeout", cursor: "original" },
+  );
+});
+
 test("sendText rejects an application ret error as not accepted", async () => {
   const client = new ILinkClient({
     fetch: async () => Response.json({ errmsg: "rejected", ret: 23 }),

@@ -1,4 +1,5 @@
 export type SessionBinding = {
+  viaQuote?: true;
   expiresAtMs: number;
   threadId: string;
   updatedAtMs: number;
@@ -11,6 +12,7 @@ export type NotificationWindow = {
 };
 
 export type RouteInboundTextInput = {
+  quotedThreadId?: string;
   binding: SessionBinding | null;
   bindingIdleTimeoutMs?: number;
   mainThreadId: string;
@@ -22,7 +24,7 @@ export type RouteInboundTextInput = {
 export type TurnRouteDecision = {
   binding: Omit<SessionBinding, "updatedAtMs"> | null;
   kind: "turn";
-  route: "binding" | "main" | "notification";
+  route: "binding" | "main" | "notification" | "quote";
   text: string;
   threadId: string;
 };
@@ -39,6 +41,15 @@ export function routeInboundText(
 ): AmbiguousNotificationRouteDecision | TurnRouteDecision {
   const bindingIdleTimeoutMs =
     input.bindingIdleTimeoutMs ?? BINDING_IDLE_TIMEOUT_MS;
+  if (input.quotedThreadId) {
+    return {
+      binding: {
+        viaQuote: true, threadId: input.quotedThreadId,
+        expiresAtMs: input.nowMs + bindingIdleTimeoutMs,
+      },
+      kind: "turn", route: "quote", threadId: input.quotedThreadId, text: input.text,
+    };
+  }
   const activeBinding =
     input.binding && input.binding.expiresAtMs > input.nowMs
       ? input.binding
@@ -48,12 +59,13 @@ export function routeInboundText(
   );
   const bindingSupersedesNotifications =
     activeBinding &&
-    liveNotificationWindows.every(
+    (activeBinding.viaQuote || liveNotificationWindows.every(
       (window) => window.deliveredAtMs <= activeBinding.updatedAtMs,
-    );
+    ));
   if (bindingSupersedesNotifications) {
     return {
       binding: {
+        ...(activeBinding.viaQuote ? { viaQuote: true as const } : {}),
         expiresAtMs: input.nowMs + bindingIdleTimeoutMs,
         threadId: activeBinding.threadId,
       },

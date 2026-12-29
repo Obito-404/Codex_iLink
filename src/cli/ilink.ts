@@ -9,6 +9,8 @@ import {
 import { join } from "node:path";
 
 import { SqliteState } from "../bridge/sqlite-state.ts";
+import { healthIssue, healthMessage } from "../bridge/health.ts";
+import type { DeliveryStatus } from "../bridge/outbox-worker.ts";
 import {
   AWAY_TIMEOUT_MINUTES_RANGE,
   isInMinuteRange,
@@ -473,6 +475,14 @@ export async function collectDoctorChecks(
       level: authExpired ? "error" : status ? "ok" : "warn",
       name: "Bridge",
     });
+    if (status?.delivery) {
+      const issue = healthIssue(status, Date.now());
+      checks.push({
+        name: "微信投递",
+        detail: [formatDeliveryStatus(status.delivery), issue ? healthMessage(issue) : ""].filter(Boolean).join("。"),
+        level: issue || status.delivery.failure || status.delivery.pending > 0 ? "warn" : "ok",
+      });
+    }
   } catch (error) {
     checks.push({
       detail: `控制管道异常: ${errorMessage(error)}`,
@@ -798,6 +808,55 @@ function startupLaunch(): ReturnType<typeof daemonLaunch> & {
   };
 }
 
+export function formatDeliveryStatus(status: DeliveryStatus): string {
+  const parts = [`待发 ${status.pending} 条`];
+  if (status.stages) {
+    const { intake, execution, work, verification, historical, blockedThreads, terminalFailure } = status.stages;
+    // During an in-place update the host may still return the aggregate only.
+    const progress = work ? [
+      ["本机排队", work.queued], ["提交中", work.submitting],
+      ["待电脑确认", work.awaitingDesktop], ["电脑已开始，等待结果", work.desktopStarted],
+      ["Codex 已接受", work.accepted], ["提交结果待核对", work.unknown],
+    ] as const : [["排队或执行中", execution]] as const;
+    for (const [name, stage] of [
+      ["待处理输入", intake], ...progress.filter(([, stage]) => stage.count > 0),
+      ["待核验通知", verification],
+    ] as const) {
+      parts.push(name + " " + stage.count + (stage.oldestAtMs === null
+        ? "" : `（最早 ${new Date(stage.oldestAtMs).toLocaleString()}）`));
+    }
+    if (!execution.count) parts.push("无排队或执行中的微信任务");
+    if (historical?.count) parts.push(`历史通知 ${historical.count} 条低频核验，不占用任务队列`);
+    if (blockedThreads) parts.push(`${blockedThreads} 个会话的队列正在等待桌面回合结束`);
+    if (terminalFailure) {
+      const reason = {
+        unavailable: "会话暂不可读", unconfirmed: "回合结束尚未确认", handoff: "通知处理尚未完成",
+      }[terminalFailure.kind];
+      parts.push(`${reason}（已尝试 ${terminalFailure.attempts} 轮，${new Date(terminalFailure.retryAtMs).toLocaleString()} 起可重试）`);
+    }
+  }
+  if (status.oldestPendingAtMs !== null) {
+    parts.push(`最早入队于 ${new Date(status.oldestPendingAtMs).toLocaleString()}`);
+  }
+  if (status.lastInboundAtMs !== null) {
+    parts.push(`上次微信输入（${new Date(status.lastInboundAtMs).toLocaleString()}）后接口已确认 ${status.confirmedSinceInbound} 条`);
+  }
+  const failure = status.failure;
+  if (failure) {
+    const codes = [
+      failure.kind,
+      ...(failure.ret !== undefined ? [`ret=${failure.ret}`] : []),
+      ...(failure.errcode !== undefined ? [`errcode=${failure.errcode}`] : []),
+      ...(failure.httpStatus !== undefined ? [`HTTP ${failure.httpStatus}`] : []),
+    ];
+    parts.push(`最近发送失败（${codes.join(" ")}，${new Date(failure.atMs).toLocaleString()}），${new Date(failure.retryAtMs).toLocaleString()} 起可重试`);
+    if (failure.kind === "send-refused") {
+      parts.push("微信接口拒收，可能受互动时间或发送次数限制。可在微信发 st 再试");
+    }
+  }
+  return parts.join("，");
+}
+
 async function statusCommand(io: CliIo): Promise<number> {
   assertWindows();
   const status = await currentHostStatus();
@@ -818,6 +877,9 @@ async function statusCommand(io: CliIo): Promise<number> {
   io.log(
     `Bridge ${phaseLabel(status.phase)}，PID ${status.pid}，启动于 ${new Date(status.startedAtMs).toLocaleString()}`,
   );
+  if (status.delivery) io.log(`微信投递　${formatDeliveryStatus(status.delivery)}`);
+  const issue = healthIssue(status, Date.now());
+  if (issue && issue !== "login") io.log(`需要留意　${healthMessage(issue)}`);
   if (isILinkAuthenticationExpired(status)) {
     io.error(
       "微信登录已失效。请执行：ilink stop → ilink login --force → ilink start",

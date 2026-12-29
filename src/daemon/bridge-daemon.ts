@@ -12,7 +12,7 @@ import {
   SqliteState,
   type TerminalNotificationJob,
 } from "../bridge/sqlite-state.ts";
-import { OutboxWorker } from "../bridge/outbox-worker.ts";
+import { OutboxWorker, type DeliveryStatus } from "../bridge/outbox-worker.ts";
 import { SqliteTurnLeaseStore } from "../coordination/turn-lease.ts";
 import { desktopQueueOperationId } from "../bridge/desktop-queue.ts";
 import {
@@ -43,6 +43,7 @@ import {
   outboundMediaDirectory,
   outboundMediaPathKey,
   parseOutboundPayload,
+  OUTBOUND_PAYLOAD_PREFIX,
   pruneOutboundMediaSnapshots,
 } from "../media/outbound-media.ts";
 
@@ -120,6 +121,9 @@ export type BridgeDaemonOptions = {
 };
 
 const DEFAULT_EVENT_QUIESCE_TIMEOUT_MS = 10_000;
+// Give command replies first access to the channel. A stalled Codex call
+// must not indefinitely suppress independently scheduled notifications.
+const REPLY_PRIORITY_WAIT_MS = 15_000;
 const TRANSPORT_MAINTENANCE_INTERVAL_MS = 60 * 60 * 1_000;
 const TERMINAL_NOTIFICATION_RECONCILE_BATCH_SIZE = 4;
 const INTERRUPTED_CONFIRMATION_READS = 5;
@@ -132,6 +136,7 @@ export class BridgeDaemon {
   readonly #liveStops = new Map<string, Promise<void>>();
   #terminalNotifier: DesktopNotifier | undefined;
   #outbox: OutboxWorker | undefined;
+  #deliveryAfterInbox: { untilMs: number } | undefined;
   #nextTransportMaintenanceAtMs = 0;
   #started = false;
   #finalDeliveryRequested = false;
@@ -142,6 +147,10 @@ export class BridgeDaemon {
 
   constructor(options: BridgeDaemonOptions) {
     this.#options = options;
+  }
+
+  deliveryStatus(): DeliveryStatus | undefined {
+    return this.#outbox?.status();
   }
 
   async start(): Promise<void> {
@@ -159,10 +168,9 @@ export class BridgeDaemon {
       const retainedPathKeys = new Set(
         this.#options.state.listOutboundAttachmentPathKeys(),
       );
-      for (const item of this.#options.state.listPendingOutbox()) {
-        if (!item.body) continue;
+      for (const body of this.#options.state.pendingPayloads(OUTBOUND_PAYLOAD_PREFIX)) {
         try {
-          const payload = parseOutboundPayload(item.body);
+          const payload = parseOutboundPayload(body);
           if (payload.type === "local-media" && payload.staged === true) {
             retainedPathKeys.add(outboundMediaPathKey(payload.path));
           }
@@ -234,6 +242,8 @@ export class BridgeDaemon {
       state: this.#options.state,
     });
     this.#outbox = new OutboxWorker({
+      deferNotifications: () => this.#deliveryAfterInbox !== undefined &&
+        this.#options.now() < this.#deliveryAfterInbox.untilMs,
       ilink: this.#options.ilink,
       onDeliveryHealth: (healthy) => this.#bridge?.recordDeliveryHealth(healthy),
       now: this.#options.now,
@@ -274,6 +284,7 @@ export class BridgeDaemon {
     this.#started = true;
     await this.#notifyILinkLifecycle("notifyStart");
     if (this.#options.background) {
+      this.#deliveryAfterInbox = { untilMs: this.#options.now() + REPLY_PRIORITY_WAIT_MS };
       this.#createWorkers(this.#options.background);
       await this.#bridge.restorePendingWork();
     }
@@ -354,9 +365,19 @@ export class BridgeDaemon {
   async #processInbox(): Promise<number> {
     // A prompt can be spooled between the session selection and the next
     // message. Observe it before every admission, even during startup replay.
-    return await this.#bridge?.drainInbox(async () => {
-      await this.#options.hookReceiver.drainSpool();
-    }) ?? 0;
+    const pending = this.#deliveryAfterInbox;
+    try {
+      return await this.#bridge?.drainInbox(async () => {
+        await this.#options.hookReceiver.drainSpool();
+      }) ?? 0;
+    } finally {
+      // A newer batch may have arrived while this pass was processing an
+      // earlier snapshot. Only its own dispatch pass can lift the barrier.
+      if (pending && pending === this.#deliveryAfterInbox) {
+        this.#deliveryAfterInbox = undefined;
+        this.#workers?.delivery.wake();
+      }
+    }
   }
 
   async pollOnce(signal?: AbortSignal): Promise<{ accepted: number; sent: number }> {
@@ -377,13 +398,17 @@ export class BridgeDaemon {
       ...(signal ? { signal } : {}),
     });
     if (!this.#workers) await this.#options.hookReceiver.drainSpool();
-    const accepted = updates.kind === "timeout" ? 0 : await this.#bridge.acceptBatch(updates, signal);
-    if (accepted > 0) {
+    const wakeInbox = () => {
+      // Let a command such as st enqueue its reply before releasing old
+      // notifications. Polling and direct replies remain independent.
+      this.#deliveryAfterInbox = { untilMs: this.#options.now() + REPLY_PRIORITY_WAIT_MS };
       this.#outbox?.resetDeferred();
-      this.#wakeDelivery();
-    }
+      this.#workers?.dispatch.wake();
+    };
+    const accepted = updates.kind === "timeout" ? 0
+      : await this.#bridge.acceptBatch(updates, signal, this.#workers ? wakeInbox : undefined);
+    if (accepted > 0) wakeInbox();
     if (this.#workers) {
-      if (accepted > 0) this.#workers.dispatch.wake();
       return { accepted, sent: 0 };
     }
     try {
@@ -586,6 +611,7 @@ export class BridgeDaemon {
     this.#bridge = undefined;
     this.#terminalNotifier = undefined;
     this.#outbox = undefined;
+    this.#deliveryAfterInbox = undefined;
     this.#workers = undefined;
     this.#started = false;
     if (cleanupErrors.length > 0) {
@@ -638,6 +664,7 @@ export class BridgeDaemon {
     const threadId = event.sessionId;
     const turnId = event.turnId;
     let interruptedObservationCount = 0;
+    let failure: "unavailable" | "unconfirmed" | "handoff" = "unavailable";
     let lastError: unknown;
     let originHint: TerminalNotificationOrigin | null | undefined;
     let threadEnsured = false;
@@ -662,7 +689,9 @@ export class BridgeDaemon {
           threadId,
         });
         readSucceeded = true;
+        failure = "unconfirmed";
         if (signal?.aborted) return;
+        if (read.thread.id !== undefined && read.thread.id !== threadId) break;
         if (originHint === undefined) {
           const classifiedOrigin = terminalNotificationOrigin(
             read.thread.source,
@@ -697,6 +726,7 @@ export class BridgeDaemon {
             ? null
             : status;
         if (confirmedStatus && (await this.#finishDesktopTurn(threadId, turnId))) {
+          failure = "handoff";
           if (signal?.aborted) return;
           if (turn && read.thread.id === threadId &&
               await this.#bridge?.finishDesktopQueueTurn(threadId, turn)) {
@@ -752,6 +782,7 @@ export class BridgeDaemon {
         interruptedObservationCount = 0;
         lastError = error;
         if (!readSucceeded && !signal?.aborted) {
+          failure = "unavailable";
           try {
             await ensureThread();
           } catch (ensureError) {
@@ -764,6 +795,9 @@ export class BridgeDaemon {
         await delay(250);
         if (signal?.aborted) return;
       }
+    }
+    if (!signal?.aborted && this.#started) {
+      this.#options.state.recovery.deferTerminal({ threadId, turnId }, failure, this.#options.now());
     }
     throw new Error("E_DESKTOP_STOP_NOT_DURABLE", { cause: lastError });
   }
@@ -852,7 +886,7 @@ export class BridgeDaemon {
 
   async #reconcileTerminalNotificationJobs(signal?: AbortSignal): Promise<void> {
     const jobs = this.#options.state.listTerminalNotificationJobs(
-      this.#options.now(),
+      this.#options.now(), true,
     );
     if (jobs.length === 0) {
       this.#terminalNotificationJobOffset = 0;

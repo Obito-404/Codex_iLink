@@ -1,8 +1,8 @@
 # Codex iLink
 
 [![CI](https://github.com/Obito-404/Codex_iLink/actions/workflows/ci.yml/badge.svg)](https://github.com/Obito-404/Codex_iLink/actions/workflows/ci.yml)
-[![Status: Preview](https://img.shields.io/badge/status-preview-f59e0b)](https://github.com/Obito-404/Codex_iLink/releases)
-[![npm: next](https://img.shields.io/badge/npm-next-CB3837?logo=npm)](https://www.npmjs.com/package/codex-ilink)
+[![GitHub Release](https://img.shields.io/github/v/release/Obito-404/Codex_iLink)](https://github.com/Obito-404/Codex_iLink/releases)
+[![npm](https://img.shields.io/npm/v/codex-ilink?logo=npm)](https://www.npmjs.com/package/codex-ilink)
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?logo=windows)](#平台与要求)
 [![License: MIT](https://img.shields.io/badge/license-MIT-22c55e)](./LICENSE)
 
@@ -18,7 +18,7 @@ Codex iLink 让你在微信里继续使用 Windows 电脑上的 Codex。
 - Bridge 持久化路由、队列和待发送结果，不保存第二份完整聊天记录。
 
 > [!WARNING]
-> 当前版本仍在预览阶段，只支持 Windows 10/11 x64。请安装 npm `next` 通道；电脑关机、休眠、断网或退出当前 Windows 用户后，本机任务无法继续。
+> 仅支持 Windows 10/11 x64。远程使用期间，请让电脑保持开机、联网并登录当前 Windows 用户，避免系统进入休眠。
 
 ![Codex iLink 系统架构](./docs/assets/codex-ilink-architecture.png)
 
@@ -28,7 +28,7 @@ Codex iLink 让你在微信里继续使用 Windows 电脑上的 Codex。
 
 | 平台 | 状态 |
 | --- | --- |
-| Windows 10/11 x64 | 预览支持 |
+| Windows 10/11 x64 | 支持 |
 | Windows on Arm | 暂不支持 |
 | macOS Intel / Apple 芯片 | 暂不支持 |
 | Linux | 暂不支持 |
@@ -43,11 +43,11 @@ Codex `0.144.x` 已通过兼容性验证。更高版本可以试用，`ilink doc
 
 ## 快速开始
 
-### 1. 安装预览版
+### 1. 安装稳定版
 
 ```powershell
 node --version
-npm install --global codex-ilink@next
+npm install --global codex-ilink@latest
 ilink setup
 ```
 

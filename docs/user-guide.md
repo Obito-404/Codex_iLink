@@ -1,18 +1,18 @@
 # Codex iLink 用户指南
 
-本文档适用于当前预览版。Codex iLink 只支持 Windows 10/11 x64；首次使用前，请先完成 README 中的[快速开始](../README.md#快速开始)。
+本文档适用于 Codex iLink 0.1.0。仅支持 Windows 10/11 x64。首次使用前，请先完成 README 中的[快速开始](../README.md#快速开始)。
 
 ## 发布通道
 
 | 通道 | npm 标签 | 当前用途 |
 | --- | --- | --- |
-| 预览版 | `next` | 当前受支持通道；用于完成真实设备与微信验收 |
-| 稳定版 | `latest` | 正式发布验收完成后使用 |
+| 稳定版 | `latest` | 日常使用 |
+| 预览版 | `next` | 试用预发布功能 |
 
-预发布版本只进入 `next`，不会移动 `latest`。当前安装命令：
+日常使用请安装稳定版。预发布版本只进入 `next`，不会移动 `latest`。
 
 ```powershell
-npm install --global codex-ilink@next
+npm install --global codex-ilink@latest
 ilink setup
 ```
 
@@ -65,15 +65,15 @@ Bridge 在当前 Windows 用户会话中后台运行，不安装系统级 Servic
 
 ### 升级
 
-预览版使用：
+等待当前任务完成后，在 PowerShell 中升级到稳定版。
 
 ```powershell
 ilink stop
-npm install --global codex-ilink@next
+npm install --global codex-ilink@latest
 ilink setup
 ```
 
-首个稳定版发布后，把 `@next` 替换为 `@latest`。
+如需试用预览版，先用 `npm view codex-ilink dist-tags` 查看版本。若 `next` 比当前版本旧，请勿直接降级，以免旧版无法读取升级后的状态库。
 
 如果本次升级安装或更新了 Guard 的 Hook 定义，请刷新 Codex Desktop，并在 Hooks 页面确认新的定义。只更新 Bridge 时，启动新版 Bridge 后就能继续在微信使用。
 

@@ -87,7 +87,7 @@ npm pack --ignore-scripts
 
 ## 5. 干净环境安装验收
 
-在 Windows 10 x64 和 Windows 11 x64 干净环境验收；npm 路径使用 Node.js 22（最低 `22.13.0`）。下面的命令把 tarball 安装到临时前缀，不覆盖正式全局安装：
+在 Windows 10 x64 和 Windows 11 x64 干净环境验收；npm 路径使用 Node.js 22（最低 `22.23.1`）。下面的命令把 tarball 安装到临时前缀，不覆盖正式全局安装：
 
 ```powershell
 $smoke = Join-Path $env:TEMP "codex-ilink-smoke"

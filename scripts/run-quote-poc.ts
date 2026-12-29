@@ -16,7 +16,7 @@ function ready() {
       (SELECT count(*) FROM inbound_messages WHERE body IS NOT NULL) +
       (SELECT count(*) FROM control_intents) +
       (SELECT count(*) FROM outbox WHERE status='pending') AS n`).get()!;
-    return n === 0 && db.prepare("PRAGMA user_version").get()?.user_version === 18 &&
+    return n === 0 && db.prepare("PRAGMA user_version").get()?.user_version === 20 &&
       !!db.prepare("SELECT 1 FROM bridge_settings WHERE main_thread_id IS NOT NULL").get() &&
       !!db.prepare("SELECT 1 FROM ilink_session").get();
   } finally { db.close(); }

@@ -52,6 +52,14 @@ function fixtureCommands(calls: string[]): CliCommands {
       calls.push("status");
       return 13;
     },
+    stats: async () => {
+      calls.push("stats");
+      return 17;
+    },
+    retryReplies: async () => {
+      calls.push("retry-replies");
+      return 18;
+    },
     stop: async () => {
       calls.push("stop");
       return 14;
@@ -59,7 +67,7 @@ function fixtureCommands(calls: string[]): CliCommands {
   };
 }
 
-test("CLI exposes its eight public commands", async () => {
+test("CLI dispatches each public command to its own handler", async () => {
   for (const [command, expectedCode] of [
     ["config", 9],
     ["doctor", 10],
@@ -68,6 +76,8 @@ test("CLI exposes its eight public commands", async () => {
     ["start", 12],
     ["startup", 16],
     ["status", 13],
+    ["stats", 17],
+    ["retry-replies", 18],
     ["stop", 14],
   ] as const) {
     const calls: string[] = [];
@@ -106,6 +116,8 @@ test("CLI help is concise and does not invoke a command", async () => {
     "start",
     "startup",
     "status",
+    "stats",
+    "retry-replies",
     "doctor",
     "stop",
   ]) {

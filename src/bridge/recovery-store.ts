@@ -4,13 +4,13 @@ import type { InboundIntent } from "./commands.ts";
 import type { OutboxItem, PendingOutboxInput, TerminalNotificationJob } from "./sqlite-state.ts";
 
 type Session = Pick<ILinkSession, "botId" | "controllerUserId">;
-type ControlRecovery = "status" | "help" | "permissions" | "projects" | "models" |
+type ControlRecovery = "status" | "stats" | "help" | "permissions" | "projects" | "models" |
   "efforts" | "first" | "archived" | "unknownCommand" | "check";
 
 // Paging forward, sequences, approvals and mutations must never run twice.
 export function recoveryFor(intent: InboundIntent): ControlRecovery {
   switch (intent.kind) {
-    case "help": case "status": case "permissions": case "projects":
+    case "help": case "status": case "stats": case "permissions": case "projects":
     case "models": case "efforts": case "unknownCommand":
       return intent.kind;
     case "sessions":
@@ -101,16 +101,23 @@ export class RecoveryStore {
     }[];
   }
 
-  finishControl(session: Session, messageId: string, reply?: PendingOutboxInput): boolean {
+  finishControl(session: Session, messageId: string, reply?: PendingOutboxInput, independent = false): boolean {
     return this.#transaction(() => {
       const removed = this.#db.prepare(`
         DELETE FROM control_intents WHERE inbound_id = (
           SELECT id FROM inbound_messages
           WHERE account_id = ? AND controller_user_id = ? AND message_id = ?
-        )
-      `).run(session.botId, session.controllerUserId, messageId);
-      if (!removed.changes || !reply) return false;
-      return this.#enqueue(reply).status === "pending";
+        ) RETURNING recovery, inbound_id
+      `).get(session.botId, session.controllerUserId, messageId);
+      if (!removed || !reply || this.#enqueue(reply).status !== "pending") return false;
+      if (independent || removed.recovery === "status" || removed.recovery === "help" || removed.recovery === "stats") {
+        this.#db.prepare(`
+          INSERT INTO reply_delivery(client_id, query_group)
+          SELECT ?, ? || ':' || accepted_at_ms FROM inbound_messages WHERE id = ?
+          ON CONFLICT(client_id) DO UPDATE SET query_group = excluded.query_group
+        `).run(reply.clientId, removed.recovery!, removed.inbound_id!);
+      }
+      return true;
     });
   }
 
@@ -139,7 +146,7 @@ export class RecoveryStore {
     return { deferred, channelBackoff };
   }
 
-  recordFailure(clientId: string, failure: DeliveryFailure, channel?: DeliveryFailure): boolean {
+  recordFailure(clientId: string, failure: DeliveryFailure, channel?: DeliveryFailure) {
     return this.#transaction(() => {
       const write = this.#db.prepare(`
         INSERT OR REPLACE INTO delivery_failures
@@ -151,9 +158,45 @@ export class RecoveryStore {
         shared, value.kind, value.ret ?? null, value.errcode ?? null,
         value.httpStatus ?? null, value.atMs, value.retryAtMs, clientId,
       ).changes;
-      if (!save(failure, 0)) return false;
+      if (!save(failure, 0)) return "gone" as const;
+      if (clientId.startsWith("codex-ilink:inbound:") && clientId.endsWith(":reply")) {
+        if (failure.kind === "send-refused") {
+          this.#db.prepare(`
+            INSERT INTO reply_delivery(client_id, refusals, first_refusal_ms) VALUES (?, 1, ?)
+            ON CONFLICT(client_id) DO UPDATE SET refusals = refusals + 1,
+              first_refusal_ms = coalesce(first_refusal_ms, excluded.first_refusal_ms)
+          `).run(clientId, failure.atMs);
+          // A shared outage or an ambiguous response is never evidence that
+          // this payload alone should be taken out of the active FIFO.
+          const parked = this.#db.prepare(`
+            UPDATE reply_delivery SET isolated_at_ms = ?
+            WHERE client_id = ? AND refusals >= 3 AND first_refusal_ms <= ?
+              AND EXISTS (SELECT 1 FROM outbox WHERE status = 'confirmed'
+                AND confirmed_at_ms > first_refusal_ms AND confirmed_at_ms <= ?)
+          `).run(failure.atMs, clientId, failure.atMs - 120_000, failure.atMs);
+          if (parked.changes) {
+            this.#db.prepare("DELETE FROM delivery_failures WHERE client_id = ?").run(clientId);
+            return "isolated" as const;
+          }
+        } else {
+          this.#db.prepare(`
+            UPDATE reply_delivery SET refusals = 0, first_refusal_ms = NULL WHERE client_id = ?
+          `).run(clientId);
+        }
+      }
       if (channel) save(channel, 1);
-      return true;
+      return "deferred" as const;
+    });
+  }
+
+  releaseIsolatedReplies(): number {
+    return this.#transaction(() => {
+      this.#db.exec(`UPDATE delivery_attempts SET manual = 1 WHERE client_id IN
+        (SELECT client_id FROM reply_delivery WHERE isolated_at_ms IS NOT NULL)`);
+      return Number(this.#db.prepare(`
+        UPDATE reply_delivery SET isolated_at_ms = NULL, refusals = 0, first_refusal_ms = NULL
+        WHERE isolated_at_ms IS NOT NULL
+      `).run().changes);
     });
   }
 

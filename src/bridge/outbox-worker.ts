@@ -175,8 +175,11 @@ export class OutboxWorker {
       }
       this.#checkBacklog = false;
     }
+    // Only jump the queue when a command has actually been refused. Keep
+    // independent task results in their normal order during network recovery.
+    const hasRefusals = items.some(item => item.refusals > 0);
     const pending = items.map((item) => ({
-      item, priority: deliveryPriority(item.clientId),
+      item, priority: hasRefusals && item.queryGroup && !item.refusals ? -1 : deliveryPriority(item.clientId),
     }));
     // Stable sort preserves creation order and multipart order within a class.
     return pending.sort((a, b) => a.priority - b.priority);
@@ -197,11 +200,14 @@ export class OutboxWorker {
     let refused = false;
     messages: for (const [index, { item, priority }] of pending.entries()) {
       if (signal?.aborted) throw signal.reason;
-      if (inputVersion !== this.#inputVersion || (priority > 0 && holdNotifications)) {
+      if (inputVersion !== this.#inputVersion ||
+          (holdNotifications && (priority > 0 || item.refusals > 0))) {
         result.deferred += pending.length - index;
         return;
       }
-      const group = orderedDeliveryGroup(item.clientId);
+      // Transient errors preserve order within one batch of identical queries.
+      // A refused payload must never hold a later diagnostic hostage.
+      const group = item.queryGroup ? (item.refusals ? null : item.queryGroup) : orderedDeliveryGroup(item.clientId);
       if (
         (this.#deferred.get(item.clientId)?.retryAtMs ?? 0) > this.#now() ||
         (group !== null && blockedGroups.has(group))
@@ -240,6 +246,9 @@ export class OutboxWorker {
             session: this.#session,
             ...(signal ? { signal } : {}),
             state: this.#state,
+          }).catch(error => {
+            if (!signal?.aborted) this.#state.metrics.failed(item.clientId, this.#now());
+            throw error;
           });
           const confirmedAtMs = this.#now();
           const route =
@@ -278,9 +287,18 @@ export class OutboxWorker {
       const channel = refused && failure.kind === "send-refused"
         ? deliveryFailure(lastError, failure.atMs, nextDelay(this.#channelBackoff))
         : undefined;
-      if (!this.#state.recovery.recordFailure(item.clientId, failure, channel)) continue;
+      const disposition = this.#state.recovery.recordFailure(item.clientId, failure, channel);
+      if (disposition === "gone") continue;
+      if (disposition === "isolated") {
+        result.failed++;
+        this.#deferred.delete(item.clientId);
+        this.#channelBackoff = undefined;
+        this.#onDeliveryHealth?.(this.#deferred.size === 0);
+        refused = false;
+        continue;
+      }
       this.#deferred.set(item.clientId, failure);
-      if (group !== null) blockedGroups.add(group);
+      if (group !== null && !(item.queryGroup && failure.kind === "send-refused")) blockedGroups.add(group);
       result.failed += 1;
       // One refusal may be specific to the payload. Two independent
       // refusals in a row are enough to back off the shared channel.

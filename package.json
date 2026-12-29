@@ -44,14 +44,14 @@
     "x64"
   ],
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=22.23.1"
   },
   "packageManager": "pnpm@11.7.0",
   "scripts": {
     "ilink": "node --disable-warning=ExperimentalWarning --experimental-strip-types src/cli/main.ts",
     "build": "tsc -p tsconfig.build.json && node scripts/copy-build-assets.mjs",
     "build:sea": "npm run build --silent && node scripts/build-sea.mjs",
-    "test": "npm run build --silent && node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.ts",
+    "test": "npm run build --silent && node scripts/run-tests.mjs",
     "typecheck": "tsc --noEmit",
     "release:policy": "node scripts/release-policy.mjs",
     "release:metadata": "node scripts/check-release.mjs",

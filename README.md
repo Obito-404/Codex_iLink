@@ -36,7 +36,7 @@ Codex iLink 让你在微信里继续使用 Windows 电脑上的 Codex。
 | 依赖 | 要求 |
 | --- | --- |
 | Codex | 已安装并登录 Codex Desktop，最低 `0.144.2` |
-| Node.js | `>=22.13.0`，支持 Node.js 22 LTS 系列 |
+| Node.js | `>=22.23.1`，支持 Node.js 22 LTS 系列 |
 | 终端 | PowerShell |
 
 Codex `0.144.x` 已通过兼容性验证。更高版本可以试用，`ilink doctor` 会提示“尚未验证”；低于 `0.144.2` 不受支持。
@@ -90,6 +90,8 @@ ilink status
 
 ## 使用与维护
 
+微信发送 `st` 查看当前任务，发送 `stats` 查看最近 24 小时的投递、排队和引用命中情况。微信收不到回复时，可以在电脑上运行 `ilink status` 和 `ilink stats`。
+
 完整说明集中在 [用户指南](./docs/user-guide.md)：
 
 | 内容 | 入口 |
@@ -114,7 +116,9 @@ ilink status
 
 ## 源码开发
 
-源码开发最低需要 Node.js 22.13；CI 与独立版发布固定使用 Node.js 22.23.1 和 pnpm 11.7。
+源码开发最低需要 Node.js 22.23.1。CI 与独立版发布固定使用 Node.js 22.23.1 和 pnpm 11.7。
+
+Bridge 和 Guard 共享 WAL 数据库。启动时会检查运行时内置的 SQLite 是否包含 [WAL 并发修复](https://sqlite.org/wal.html)。在 Windows x64 上，如果系统运行时缺少修复，npm 入口及测试脚本可转交给已放在 `%LOCALAPPDATA%\Codex_iLink\runtime\22.23.1\node.exe` 的官方二进制。入口会核对固定 SHA-256，不自动下载或修改系统 PATH。用 `ilink doctor` 核对实际版本。
 
 ```powershell
 git clone https://github.com/Obito-404/Codex_iLink.git

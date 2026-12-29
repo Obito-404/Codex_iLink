@@ -14,6 +14,7 @@ import { SqliteState } from "../src/bridge/sqlite-state.ts";
 import { formatDeliveryStatus } from "../src/cli/ilink.ts";
 import { SqliteTurnLeaseStore } from "../src/coordination/turn-lease.ts";
 import { ILinkError } from "../src/ilink/protocol.ts";
+import { supportsConcurrentWal } from "../src/runtime/sqlite-runtime.ts";
 
 const session = {
   botId: "bot", controllerUserId: "owner", botToken: "private", baseUrl: "https://example.invalid",
@@ -141,6 +142,91 @@ test("outbox failure rolls back control completion, while a no-text decision ret
   assert.throws(() => recovery.finishControl(session, "x", { ...reply, body: "different" }), /collision/u);
   recovery.finishControl(session, "y");
   assert.deepEqual(f.reopen().recovery.pendingControls(session).map((m) => m.messageId), ["x"]);
+});
+
+test("the SQLite runtime gate recognizes both upstream WAL fixes and backports", () => {
+  for (const version of ["3.50.4", "3.50.6", "3.51.2", "3.44.5", "3.49.9", undefined, "3.51"]) {
+    assert.equal(supportsConcurrentWal(version), false);
+  }
+  for (const version of ["3.51.3", "3.50.7", "3.44.6", "3.52.0", "4.0.0"]) {
+    assert.equal(supportsConcurrentWal(version), true);
+  }
+});
+
+test("real st, help and quoted st bypass a refused command after restart, dependent replies retain FIFO", async t => {
+  const f = fixture(t);
+  let now = 100;
+  const id = (key: string) => inboundReplyClientId(session.botId, key);
+  for (const key of ["old", "next"]) {
+    f.state.enqueueOutbox({ clientId: id(key), body: key, contextToken: "old-ctx", targetUserId: "owner", createdAtMs: now++ });
+  }
+  const sent: string[] = [];
+  let reject = true;
+  const ilink = { async sendText({ clientId }: { clientId: string }) {
+    sent.push(clientId);
+    if (reject && clientId === id("old")) throw new ILinkError({ kind: "send-refused", message: "refused", ret: -2 });
+    return { accepted: true as const, clientId };
+  } };
+  const worker = (state: SqliteState) => new OutboxWorker({ state, session, ilink, now: () => now });
+  await worker(f.state).drain();
+  assert.deepEqual(sent.splice(0), [id("old")]);
+  const bridge = new BridgeEngine({
+    state: f.state, session, ilink, wakeOutbox() {}, now: () => now++, newId: () => "unique",
+  });
+  await bridge.ingestBatch({ cursor: "new", messages: ["st", "help", "st"].map((text, index) => ({
+    from_user_id: "owner", message_id: 10 + index, context_token: "new-" + index,
+    item_list: [{ type: 1, text_item: { text },
+      ...(index === 2 ? { ref_msg: { svr_id: "999" } } : {}) }],
+  })) });
+  bridge.close();
+  const state = f.reopen();
+  const w = worker(state);
+  await w.drain();
+  assert.deepEqual(sent.splice(0), [id("10"), id("11"), id("12"), id("old")]);
+  assert.equal(state.getOutbox(id("next"))?.status, "pending");
+  reject = false;
+  now += 61_000;
+  await w.drain();
+  assert.deepEqual(sent, [id("old"), id("next")]);
+  assert.equal(state.outboxStats().pending, 0);
+});
+
+test("a repeated command rejection is isolated only with independent success, recoverable without a new submission", async t => {
+  const f = fixture(t);
+  const clientId = inboundReplyClientId("bot", "old");
+  let now = 100;
+  f.state.enqueueOutbox({ clientId, body: "secret reply", contextToken: "secret", targetUserId: "owner", createdAtMs: now });
+  const w = new OutboxWorker({ state: f.state, now: () => now, session, ilink: {
+    async sendText({ clientId: id }) {
+      if (id === clientId) throw new ILinkError({ kind: "send-refused", ret: -2, message: "mock" });
+      return { accepted: true as const, clientId: id };
+    },
+  } });
+  for (let i = 0; i < 3; i++) { await w.drain(); now += 120_000; }
+  assert.equal(f.state.outboxStats().isolated, 0, "whole-channel outages must not quarantine");
+  f.state.enqueueOutbox({ clientId: "second", body: "independent", contextToken: "new", targetUserId: "owner", createdAtMs: now });
+  await w.drain();
+  assert.equal(f.state.outboxStats().isolated, 0);
+  now += 300_000;
+  await w.drain();
+  assert.equal(w.status().pending, 0);
+  assert.equal(w.status().isolated, 1);
+  assert.match(formatDeliveryStatus(w.status()), /retry-replies/u);
+  assert.doesNotMatch(JSON.stringify(w.status()), /secret|codex-ilink:inbound|private text/u);
+  const state = f.reopen();
+  f.receive("fresh");
+  const sent: string[] = [];
+  const recovered = new OutboxWorker({ state, session, now: () => now, ilink: {
+    async sendText({ clientId: id }) { sent.push(id); return { accepted: true as const, clientId: id }; },
+  } });
+  await recovered.drain();
+  assert.equal(sent.length, 0);
+  assert.equal(state.recovery.releaseIsolatedReplies(), 1);
+  assert.equal(state.recovery.releaseIsolatedReplies(), 0);
+  await recovered.drain();
+  assert.deepEqual(sent, [clientId]);
+  assert.equal(state.getOutbox(clientId)?.body, null);
+  assert.equal(state.outboxStats().isolated, 0);
 });
 
 test("persistent refusal survives repeated restarts and duplicate input, a new id clears it before wake", async (t) => {

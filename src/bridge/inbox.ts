@@ -76,7 +76,7 @@ export class BridgeInbox {
       fresh.push(message);
       knownMessageIds.add(message.messageId);
     }
-    // During slow downloads, only explicit st/help may pass plain media.
+    // During slow downloads, only explicit diagnostic queries may pass plain media.
     // Never pass task text, routing, approvals or a sequence. Keep the old
     // cursor until the whole batch is durable so cancellation is replayable.
     const early: InboundMessageInput[] = [];
@@ -85,7 +85,7 @@ export class BridgeInbox {
       for (const message of fresh) {
         if (message.kind !== "text") break;
         const intent = parseInboundText(message.text);
-        if (intent.kind === "status" || intent.kind === "help") {
+        if (intent.kind === "status" || intent.kind === "help" || intent.kind === "stats") {
           early.push({
             body: serializeDurableTurnInput({
               version: 1, text: message.text, attachments: [], ...quoteFields(message),

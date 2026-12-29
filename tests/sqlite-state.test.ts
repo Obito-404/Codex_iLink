@@ -95,7 +95,7 @@ try {
     const reopened = new SqliteState(path);
     assert.deepEqual(reopened.storageDiagnostics(), {
       journalMode: "wal",
-      schemaVersion: 18,
+      schemaVersion: 20,
       synchronous: "full",
     });
     assert.deepEqual(reopened.listQueuedTurns(), [
@@ -222,7 +222,7 @@ test("schema v11 attachment intents migrate as untrusted legacy paths", () => {
     database.close();
 
     migrated = new SqliteState(path);
-    assert.equal(migrated.storageDiagnostics().schemaVersion, 18);
+    assert.equal(migrated.storageDiagnostics().schemaVersion, 20);
     assert.equal(
       migrated.listOutboundAttachmentIntents("legacy-turn")[0]
         ?.snapshotProvenance,
@@ -298,7 +298,7 @@ test("schema v13 adds bounded transport indexes without losing state", () => {
     database.close();
 
     state = new SqliteState(path);
-    assert.equal(state.storageDiagnostics().schemaVersion, 18);
+    assert.equal(state.storageDiagnostics().schemaVersion, 20);
     assert.equal(state.listInboundMessages()[0]?.messageId, "message-index");
     state.close();
     state = null;
@@ -707,7 +707,7 @@ test("controller identity and database configuration survive reopening", () => {
     const first = new SqliteState(path);
     assert.deepEqual(first.storageDiagnostics(), {
       journalMode: "wal",
-      schemaVersion: 18,
+      schemaVersion: 20,
       synchronous: "full",
     });
     assert.deepEqual(
@@ -772,7 +772,7 @@ test("schema v14 removes legacy local permission profiles", () => {
     database.close();
 
     migrated = new SqliteState(path);
-    assert.equal(migrated.storageDiagnostics().schemaVersion, 18);
+    assert.equal(migrated.storageDiagnostics().schemaVersion, 20);
     migrated.close();
     migrated = null;
 
@@ -2388,7 +2388,7 @@ test("schema v6 deletes legacy plain-text scheduler payloads", () => {
     database.close();
 
     state = new SqliteState(path);
-    assert.equal(state.storageDiagnostics().schemaVersion, 18);
+    assert.equal(state.storageDiagnostics().schemaVersion, 20);
     assert.deepEqual(state.listQueuedTurns(), []);
     assert.equal(state.getDispatchIntent("legacy-operation"), null);
     assert.equal(state.countActiveDispatches(), 0);
@@ -2550,7 +2550,7 @@ test("schema v15 keeps legacy permission defaults inert", () => {
     database.close();
 
     reopened = new SqliteState(path);
-    assert.equal(reopened.storageDiagnostics().schemaVersion, 18);
+    assert.equal(reopened.storageDiagnostics().schemaVersion, 20);
     reopened.resetUserTimingSettings(1_000);
     reopened.close();
     reopened = null;
@@ -3097,6 +3097,54 @@ test("project and session list snapshots keep their displayed numbering for ten 
   }
 });
 
+test("v19 upgrade preserves pending commands, rejected replies, retry state and quote receipts", t => {
+  const directory = mkdtempSync(join(tmpdir(), "ilink-v19-"));
+  const path = join(directory, "state.db");
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const old = new DatabaseSync(path);
+  try {
+    applyMigrations(old, 1, 19);
+    old.exec(`
+      PRAGMA user_version = 19;
+      INSERT INTO inbound_messages
+        (id, account_id, controller_user_id, message_id, context_token, received_at_ms)
+        VALUES (1,'bot','owner','query','a',1), (2,'bot','owner','action','b',2);
+      INSERT INTO control_intents VALUES (1,'status'), (2,'check');
+      INSERT INTO outbox
+        (client_id, target_user_id, context_token, body, body_sha256, status, created_at_ms, confirmed_at_ms)
+        VALUES ('hold','owner','a','reply','hash','pending',1,NULL),
+               ('retry','owner','b','result','hash','pending',2,NULL),
+               ('sent','owner','c',NULL,'hash','confirmed',3,4);
+      INSERT INTO reply_delivery VALUES ('hold','status:1',3,1,120001);
+      INSERT INTO delivery_failures(client_id,channel,kind,at_ms,retry_at_ms)
+        VALUES ('retry',0,'http',120000,150000);
+      INSERT INTO quote_routes VALUES ('sent','bot','owner','900','thread',900000);
+    `);
+  } finally {
+    old.close();
+  }
+  const state = new SqliteState(path);
+  try {
+    const session = { botId: "bot", controllerUserId: "owner" };
+    assert.equal(state.storageDiagnostics().schemaVersion, 20);
+    assert.deepEqual(state.recovery.pendingControls(session).map(c => [c.messageId, c.recovery]),
+      [["query", "status"], ["action", "check"]]);
+    assert.equal(state.resolveQuotedThread(session, "900", 150000), "thread");
+    assert.equal(state.metrics.daily(150000).sent, 0);
+    assert.equal(state.outboxStats().isolated, 1);
+    assert.deepEqual(state.listPendingOutboxHeaders().map(h => h.clientId), ["retry"]);
+    assert.equal(state.recovery.deliveryFailures().deferred.get("retry")?.retryAtMs, 150000);
+    assert.equal(state.recovery.releaseIsolatedReplies(), 1);
+    assert.equal(state.getOutbox("hold")?.body, "reply");
+    state.confirmOutbox("hold", 150001);
+    state.confirmOutbox("retry", 150002);
+    const stats = state.metrics.daily(150002);
+    assert.deepEqual([stats.sent, stats.recovered, stats.retries], [2, 2, 1]);
+  } finally {
+    state.close();
+  }
+});
+
 function applyMigrations(
   database: DatabaseSync,
   firstVersion: number,
@@ -3119,6 +3167,10 @@ function applyMigrations(
     "drop-thread-permission-profiles",
     "default-thread-permissions",
     "terminal-notification-jobs",
+    "bridge-recovery",
+    "quote-routes",
+    "reply-delivery",
+    "runtime-metrics",
   ];
   const migrations = join(process.cwd(), "src", "bridge", "migrations");
   for (let version = firstVersion; version <= lastVersion; version += 1) {

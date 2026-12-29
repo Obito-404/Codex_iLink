@@ -9,6 +9,7 @@ import {
 import { join } from "node:path";
 
 import { SqliteState } from "../bridge/sqlite-state.ts";
+import { formatDailyStats } from "../bridge/runtime-metrics.ts";
 import { healthIssue, healthMessage } from "../bridge/health.ts";
 import type { DeliveryStatus } from "../bridge/outbox-worker.ts";
 import {
@@ -73,6 +74,8 @@ export const CLI_HELP = `用法: ilink <command>
   login   扫码绑定唯一微信用户；失效时用 login --force
   start   在后台启动微信 Bridge
   status  查看 Bridge 状态
+  stats   查看最近 24 小时的运行统计
+  retry-replies  恢复已隔离的微信命令回执，不重复执行命令
   doctor  检查运行环境、Guard、绑定与启动状态
   stop    优雅停止后台 Bridge
 
@@ -92,6 +95,8 @@ export type CliCommands = {
   start(): Promise<number>;
   startup(args: readonly string[]): Promise<number>;
   status(): Promise<number>;
+  stats(): Promise<number>;
+  retryReplies(): Promise<number>;
   stop(): Promise<number>;
 };
 
@@ -290,6 +295,8 @@ export async function runCli(
     if (command === "start") return await commands.start();
     if (command === "startup") return await commands.startup(argv.slice(1));
     if (command === "status") return await commands.status();
+    if (command === "stats") return await commands.stats();
+    if (command === "retry-replies") return await commands.retryReplies();
     if (command === "doctor") return await commands.doctor();
     if (command === "stop") return await commands.stop();
     if (command === "__run") return await runDaemonProcess(io);
@@ -418,7 +425,7 @@ export async function collectDoctorChecks(
       state = new SqliteState(paths.stateDatabasePath);
       const diagnostics = state.storageDiagnostics();
       checks.push({
-        detail: `schema=${diagnostics.schemaVersion}, WAL=${diagnostics.journalMode}, sync=${diagnostics.synchronous}`,
+        detail: `schema=${diagnostics.schemaVersion}, WAL=${diagnostics.journalMode}, sync=${diagnostics.synchronous}, Node=${process.versions.node}, SQLite=${process.versions.sqlite}`,
         level:
           diagnostics.schemaVersion >= 1 &&
           diagnostics.journalMode.toLowerCase() === "wal" &&
@@ -480,7 +487,7 @@ export async function collectDoctorChecks(
       checks.push({
         name: "微信投递",
         detail: [formatDeliveryStatus(status.delivery), issue ? healthMessage(issue) : ""].filter(Boolean).join("。"),
-        level: issue || status.delivery.failure || status.delivery.pending > 0 ? "warn" : "ok",
+        level: issue || status.delivery.failure || status.delivery.pending > 0 || status.delivery.isolated ? "warn" : "ok",
       });
     }
   } catch (error) {
@@ -518,8 +525,26 @@ function productionCommands(io: CliIo): CliCommands {
     start: () => startCommand(io),
     startup: (args) => startupCommand(io, args),
     status: () => statusCommand(io),
+    stats: () => deliveryCommand(io, "stats"),
+    retryReplies: () => deliveryCommand(io, "retry-replies"),
     stop: () => stopCommand(io),
   };
+}
+
+async function deliveryCommand(io: CliIo, command: "stats" | "retry-replies"): Promise<number> {
+  assertWindows();
+  const state = new SqliteState(runtimePaths().stateDatabasePath);
+  try {
+    if (command === "stats") {
+      io.log(formatDailyStats(state.metrics.daily(Date.now())));
+    } else {
+      const count = state.recovery.releaseIsolatedReplies();
+      io.log(`已恢复 ${count} 条命令回执，Bridge 将按原编号重试投递，不重新执行命令。`);
+    }
+    return 0;
+  } finally {
+    state.close();
+  }
 }
 
 async function setupCommand(io: CliIo): Promise<number> {
@@ -810,6 +835,7 @@ function startupLaunch(): ReturnType<typeof daemonLaunch> & {
 
 export function formatDeliveryStatus(status: DeliveryStatus): string {
   const parts = [`待发 ${status.pending} 条`];
+  if (status.isolated) parts.push(`已隔离 ${status.isolated} 条反复拒收的命令回执，运行 ilink retry-replies 可恢复投递`);
   if (status.stages) {
     const { intake, execution, work, verification, historical, blockedThreads, terminalFailure } = status.stages;
     // During an in-place update the host may still return the aggregate only.

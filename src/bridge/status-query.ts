@@ -52,7 +52,7 @@ export async function statusReply(query: StatusQuery): Promise<string> {
   const guardedThreadIds = new Set(query.state.listGuardedThreadIds(nowMs));
   const work = query.state.recovery.workStats();
   const queueCount = work.queued.count;
-  const { pending: pendingSends } = query.state.outboxStats();
+  const { pending: pendingSends, isolated } = query.state.outboxStats();
   for (const dispatch of query.state.listUnresolvedDispatchIntents()) {
     if (!isDesktopQueueDispatch(dispatch)) continue;
     const name = knownActive.get(dispatch.threadId)?.title ?? findThreadTitle(threadPages, dispatch.threadId);
@@ -138,6 +138,7 @@ export async function statusReply(query: StatusQuery): Promise<string> {
     ...(work.submitting.count ? [`提交中：${work.submitting.count}`] : []),
     ...(work.unknown.count ? [`提交结果待核对：${work.unknown.count}，请先查看电脑上的原会话。`] : []),
     ...(pendingSends > 0 ? [`生成本条回复时还有 ${pendingSends} 条微信消息待发。`] : []),
+    ...(isolated ? [`已隔离 ${isolated} 条反复拒收的命令回执，可在电脑运行 ilink retry-replies 恢复投递。`] : []),
     ...(notificationCount > 0
       ? [`通知回复窗口：${String(notificationCount)}`]
       : []),

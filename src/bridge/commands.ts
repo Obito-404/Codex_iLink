@@ -1,3 +1,13 @@
+export class ControlCommandRejected extends Error {
+  readonly reply: string;
+
+  constructor(reply: string) {
+    super(reply);
+    this.name = "ControlCommandRejected";
+    this.reply = reply;
+  }
+}
+
 export type AtomicControlIntent =
   | { code: string | null; kind: "approve" }
   | { confirmationCode: string | null; kind: "approveAll" }
@@ -20,6 +30,7 @@ export type AtomicControlIntent =
   | { kind: "selectProject"; index: number }
   | { kind: "sessions"; page: "archived" | "first" | "next" }
   | { kind: "status" }
+  | { kind: "stats" }
   | { kind: "stopTurn" };
 
 export type ControlSequenceIntent = {
@@ -55,6 +66,7 @@ export const COMMAND_HELP = [
   "stop　停止当前会话里正在运行的微信任务",
   "exit　退出当前项目，返回微信主会话",
   "st　查看当前会话和任务状态",
+  "stats　查看最近 24 小时的投递和排队统计",
   "",
   "【模型和权限】",
   "model　查看可用模型，发 model2 选择第 2 个",
@@ -95,6 +107,8 @@ export function parseInboundText(text: string): InboundIntent {
       return { kind: "exitSession" };
     case "st":
       return { kind: "status" };
+    case "stats":
+      return { kind: "stats" };
     case "perm":
       return { kind: "permissions" };
     case "model":

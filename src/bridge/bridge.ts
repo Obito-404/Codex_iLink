@@ -4,6 +4,7 @@ import { win32 } from "node:path";
 import {
   type AtomicControlIntent,
   COMMAND_HELP,
+  ControlCommandRejected,
   looksLikeControlRequest,
   parseInboundText,
   routedControlIntent,
@@ -17,11 +18,10 @@ import { recoveryFor } from "./recovery-store.ts";
 import { DesktopRecovery, findThreadTurn, isTerminalTurnStatus } from "./desktop-recovery.ts";
 import {
   inboundFailureText,
-  serializeDurableTurnInput,
   type DurableTurnInput,
 } from "./turn-input.ts";
 import type { TurnSubmission } from "../codex/codex-runtime.ts";
-import { canQueueOnDesktop, desktopQueueOperationId, type DesktopQueuePort } from "./desktop-queue.ts";
+import { desktopQueueOperationId, type DesktopQueuePort } from "./desktop-queue.ts";
 import {
   SqliteState,
   OutboundAttachmentIntentError,
@@ -51,16 +51,13 @@ import {
   CODEX_OUTCOME_UNKNOWN_TEXT,
   TurnScheduler,
 } from "./turn-scheduler.ts";
-import { routeInboundText } from "../domain/route-inbound.ts";
+import { InboundRouter } from "./inbound-router.ts";
 import {
   SqliteTurnLeaseStore,
 } from "../coordination/turn-lease.ts";
-import {
-  buildThreadPreview,
-  paginateThreads,
-  type ThreadPreview,
-} from "./thread-catalog.ts";
+import { SessionNavigation, sameWindowsPath } from "./session-navigation.ts";
 import { approvalsReviewerText, compactModelName, projectDisplayName, statusReply } from "./status-query.ts";
+import { formatDailyStats } from "./runtime-metrics.ts";
 import type {
   ILinkSession,
   WireWeixinMessage,
@@ -109,16 +106,6 @@ type ControlReplyResult = {
   ok: boolean;
   reply: string | null;
 };
-
-class ControlCommandRejected extends Error {
-  readonly reply: string;
-
-  constructor(reply: string) {
-    super(reply);
-    this.name = "ControlCommandRejected";
-    this.reply = reply;
-  }
-}
 
 export type CodexTurnStarter = Partial<DesktopQueuePort> & {
   archiveThread?(threadId: string): Promise<Record<string, unknown>>;
@@ -216,7 +203,8 @@ export class BridgeEngine {
   #mainThreadId: string | undefined;
   readonly #outboundDirectory: string | undefined;
   readonly #inbox: BridgeInbox;
-  readonly #listProjects: BridgeEngineOptions["listProjects"];
+  readonly #navigation: SessionNavigation;
+  readonly #router: InboundRouter;
   readonly #newId: () => string;
   readonly #newThreadPermissions: BridgeEngineOptions["newThreadPermissions"];
   readonly #now: () => number;
@@ -272,7 +260,7 @@ export class BridgeEngine {
       ? outboundMediaDirectory(options.inboxDirectory)
       : undefined;
     this.#inbox = new BridgeInbox(options);
-    this.#listProjects = options.listProjects;
+    this.#navigation = new SessionNavigation(options, () => this.#mainThreadId);
     this.#newId = options.newId;
     this.#newThreadPermissions = options.newThreadPermissions;
     this.#now = options.now;
@@ -304,6 +292,14 @@ export class BridgeEngine {
         state: options.state,
       });
     }
+    this.#router = new InboundRouter({
+      state: options.state, session: options.session, now: options.now,
+      ...(options.codex ? { codex: options.codex } : {}),
+      ...(options.inboxDirectory ? { inboxDirectory: options.inboxDirectory } : {}),
+      inbox: this.#inbox, scheduler: this.#scheduler,
+      mainThreadId: () => this.#mainThreadId,
+      reply: (token, id, text, independent) => this.#replyToCommand(token, id, text, independent),
+    });
     const isLive = options.codex?.isServerRequestLive?.bind(options.codex);
     const respond = options.codex?.respondToServerRequest?.bind(options.codex);
     this.#approvals = respond
@@ -944,7 +940,7 @@ export class BridgeEngine {
     let intent = parseInboundText(input.turnInput.text);
     if (input.turnInput.quotedMessageId !== undefined) {
       this.#batchApprovalConfirmation = undefined;
-      return this.#processQuote(input, intent.kind);
+      return this.#router.processQuote(input, intent.kind);
     }
     if (
       intent.kind === "message" &&
@@ -990,7 +986,7 @@ export class BridgeEngine {
       );
     }
     if (intent.kind === "message") {
-      return this.#dispatchTurn({
+      return this.#router.dispatchTurn({
         contextToken: input.contextToken,
         messageId: input.messageId,
         turnInput: {
@@ -1021,62 +1017,12 @@ export class BridgeEngine {
     );
   }
 
-  async #processQuote(
-    input: { contextToken: string; messageId: string; turnInput: DurableTurnInput },
-    kind: ReturnType<typeof parseInboundText>["kind"],
-  ): Promise<number> {
-    const { messageId, contextToken, turnInput } = input;
-    const reply = async (text: string) => {
-      if (!this.#state.recovery.claimControl(this.#session, messageId, "check")) return 0;
-      try {
-        return await this.#replyToCommand(contextToken, messageId, text);
-      } finally {
-        await this.#inbox.cleanupMedia(this.#inbox.dedupeKey(messageId));
-      }
-    };
-    const id = turnInput.quotedMessageId;
-    const threadId = id && this.#state.resolveQuotedThread(this.#session, id, this.#now());
-    if (!threadId) {
-      return reply("没有识别出引用的任务，未提交。请引用最近 30 天内的新任务结果，或用 p、s 选择会话后重发。");
-    }
-    if (kind === "help") return reply(COMMAND_HELP);
-    if (kind !== "message" && kind !== "status") {
-      return reply("引用仅用于回复任务。为避免操作错会话，这条命令没有执行。请单独发送命令，或引用后发 st 核对目标。");
-    }
-
-    // A title or project directory is for display only. Only a stored receipt
-    // can nominate a thread. Never use a heuristic fallback for an explicit quote.
-    let projectPath: string | null = null;
-    let title = threadId;
-    if (this.#codex?.readThread) {
-      try {
-        const { thread } = await this.#codex.readThread({ includeTurns: false, threadId });
-        if (thread.id !== undefined && thread.id !== threadId) {
-          return reply("引用的会话与电脑返回的会话不一致，未提交。请重新选择会话。");
-        }
-        const cwd = stringField(thread, "cwd");
-        if (thread.id === threadId && threadId !== this.#mainThreadId &&
-            cwd && win32.isAbsolute(cwd) &&
-            (!this.#inboxDirectory || !sameWindowsPath(cwd, this.#inboxDirectory))) {
-          projectPath = cwd;
-        }
-        title = stringField(thread, "name") || stringField(thread, "title") || threadId;
-      } catch {
-        // The normal scheduler handles resume, writer conflicts and missing threads.
-      }
-    }
-    if (kind === "status") {
-      const name = projectPath ? projectDisplayName(projectPath) + " · " + title : title;
-      return reply(`引用目标：${name}\n仅核对，未切换会话。引用原消息发送正文即可继续。`);
-    }
-    return this.#dispatchTurn(input, { threadId, projectPath });
-  }
-
   async #controlReply(
     intent: AtomicControlIntent,
     contextToken: string,
   ): Promise<ControlReplyResult> {
     if (intent.kind === "help") return { ok: true, reply: COMMAND_HELP };
+    if (intent.kind === "stats") return { ok: true, reply: formatDailyStats(this.#state.metrics.daily(this.#now())) };
     if (
       intent.kind === "clearSession" ||
       intent.kind === "compactSession" ||
@@ -1113,8 +1059,8 @@ export class BridgeEngine {
       try {
         const reply =
           intent.kind === "projects"
-            ? await this.#projectListReply()
-            : await this.#selectProjectReply(intent.index);
+            ? await this.#navigation.projectListReply()
+            : await this.#navigation.selectProjectReply(intent.index);
         return { ok: true, reply };
       } catch (error) {
         return controlFailureReply(error, "项目命令执行失败，请稍后重试。");
@@ -1124,8 +1070,8 @@ export class BridgeEngine {
       try {
         const reply =
           intent.kind === "sessions"
-            ? await this.#sessionListReply(intent.page)
-            : await this.#enterSessionReply(intent.index);
+            ? await this.#navigation.sessionListReply(intent.page)
+            : await this.#navigation.enterSessionReply(intent.index);
         return { ok: true, reply };
       } catch (error) {
         return controlFailureReply(error, "会话命令执行失败，请稍后重试。");
@@ -1530,220 +1476,19 @@ export class BridgeEngine {
     contextToken: string,
     messageId: string,
     text: string,
+    independent = false,
   ): Promise<number> {
     const clientId = inboundReplyClientId(this.#session.botId, messageId);
     if (!this.#state.recovery.finishControl(this.#session, messageId, {
       clientId, contextToken, body: text, createdAtMs: this.#now(),
       targetUserId: this.#session.controllerUserId,
-    })) return 0;
+    }, independent)) return 0;
     if (this.#wakeOutbox) this.#wakeOutbox();
     else {
       await this.#deliverText(clientId, contextToken, text);
       this.#state.confirmOutbox(clientId, this.#now());
     }
     return 1;
-  }
-
-  async #projectListReply(): Promise<string> {
-    const projects = await this.#refreshProjectSnapshot();
-    if (projects.length === 0) {
-      return "暂无可选项目。";
-    }
-    return [
-      "项目",
-      ...projects.map(
-        (project, index) => `${String(index + 1)}. ${project.name}`,
-      ),
-      "使用 p<n> 选择项目；编号自本列表生成起 10 分钟内有效。",
-    ].join("\n");
-  }
-
-  async #readProjects(): Promise<readonly ProjectNavigationEntry[]> {
-    if (!this.#inboxDirectory || !this.#listProjects) {
-      throw new Error("project navigation is not configured");
-    }
-    return (await this.#listProjects()).filter(
-      (project) => !sameWindowsPath(project.cwd, this.#inboxDirectory ?? ""),
-    );
-  }
-
-  async #refreshProjectSnapshot(): Promise<readonly ProjectNavigationEntry[]> {
-    const projects = await this.#readProjects();
-    const nowMs = this.#now();
-    this.#state.replaceProjectSnapshot({
-      createdAtMs: nowMs,
-      expiresAtMs: nowMs + 10 * 60 * 1_000,
-      projects: projects.map(({ cwd }) => cwd),
-    });
-    return projects;
-  }
-
-  async #selectProjectReply(index: number): Promise<string> {
-    const snapshot = this.#state.getProjectSnapshot(this.#now());
-    const projects = snapshot
-      ? await this.#readProjects()
-      : await this.#refreshProjectSnapshot();
-    const listedPath = snapshot?.projects[index - 1];
-    const project = snapshot
-      ? projects.find(({ cwd }) => listedPath !== undefined && sameWindowsPath(cwd, listedPath))
-      : projects[index - 1];
-    if (!project) {
-      throw new ControlCommandRejected("项目编号无效，请按 p 当前列表选择。");
-    }
-    this.#state.selectProjectForNavigation(project.cwd);
-    return `已选择项目：${project.name}\n已退出原会话，请用 s 查看会话或用 new 新建。`;
-  }
-
-  async #sessionListReply(
-    mode: "archived" | "first" | "next",
-  ): Promise<string> {
-    if (!this.#inboxDirectory) {
-      throw new Error("session navigation is not configured");
-    }
-    let archived = mode === "archived";
-    let pageNumber = 1;
-    if (mode === "next") {
-      const previous = this.#state.getSessionSnapshot(this.#now());
-      if (!previous) {
-        throw new ControlCommandRejected(
-          "会话列表已过期，请先用 s 或 sarc 刷新。",
-        );
-      }
-      if (!previous.hasNext) {
-        throw new ControlCommandRejected("当前会话列表没有下一页。");
-      }
-      archived = previous.archived;
-      pageNumber = previous.page + 1;
-    }
-    const { projectName: scope, page } = await this.#refreshSessionSnapshot(
-      archived,
-      pageNumber,
-    );
-    if (page.items.length === 0) {
-      return `${archived ? "归档会话" : "会话"} · ${scope}\n暂无会话。`;
-    }
-    return [
-      `${archived ? "归档会话" : "会话"} · ${scope} · 第 ${String(page.page)} 页`,
-      ...page.items.map((thread, index) => {
-        const title = thread.title ?? thread.id;
-        const status = thread.status ?? "unknown";
-        return `${String(index + 1)}. ${title} [${status}]`;
-      }),
-      ...(page.hasNext ? ["下一页：s+"] : []),
-      "使用 s<n> 进入会话；编号自本页生成起 10 分钟内有效。",
-    ].join("\n");
-  }
-
-  async #refreshSessionSnapshot(archived: boolean, pageNumber: number) {
-    if (!this.#inboxDirectory) {
-      throw new Error("session navigation is not configured");
-    }
-    const currentProject = this.#state.getBridgeSettings().selectedProjectPath;
-    const [rawPages, projects] = await Promise.all([
-      this.#listThreadPages(archived),
-      currentProject && this.#listProjects ? this.#readProjects() : [],
-    ]);
-    const project = currentProject
-      ? projects.find(({ cwd }) => sameWindowsPath(cwd, currentProject)) ??
-        projects.find(({ roots }) => roots?.some((root) => sameWindowsPath(root, currentProject)))
-      : undefined;
-    const page = paginateThreads(rawPages, {
-      archived,
-      inboxCwd: this.#inboxDirectory,
-      mainThreadId: this.#mainThreadId ?? null,
-      page: pageNumber,
-      projectCwd: currentProject,
-      ...(project?.id ? { projectId: project.id } : {}),
-      ...(project?.roots ? { projectRoots: project.roots } : {}),
-    });
-    const nowMs = this.#now();
-    this.#state.replaceSessionSnapshot({
-      archived,
-      createdAtMs: nowMs,
-      expiresAtMs: nowMs + 10 * 60 * 1_000,
-      hasNext: page.hasNext,
-      page: page.page,
-      projectPath: currentProject,
-      threads: page.items.map((thread) => ({
-        archived,
-        projectPath: currentProject,
-        threadId: thread.id,
-      })),
-    });
-    return { projectName: project?.name ?? projectDisplayName(currentProject), page };
-  }
-
-  async #enterSessionReply(index: number): Promise<string> {
-    const nowMs = this.#now();
-    let snapshot = this.#state.getSessionSnapshot(nowMs);
-    if (!snapshot) {
-      await this.#refreshSessionSnapshot(false, 1);
-      snapshot = this.#state.getSessionSnapshot(this.#now());
-    }
-    if (!snapshot) throw new Error("session snapshot was not created");
-    const target = snapshot.threads[index - 1];
-    if (!target) {
-      throw new ControlCommandRejected("会话编号无效，请按当前 s 列表选择。");
-    }
-    if (
-      !this.#codex?.resumeThread ||
-      !this.#codex.readThread ||
-      (target.archived && !this.#codex.unarchiveThread)
-    ) {
-      throw new Error("session resume is not configured");
-    }
-    if (target.archived) {
-      await this.#codex.unarchiveThread?.(target.threadId);
-    }
-    let resumed: Record<string, unknown> | undefined;
-    let desktopRead: { thread: Record<string, unknown> } | undefined;
-    try {
-      resumed = await this.#resumeThreadForControl(target.threadId);
-    } catch (error) {
-      if (!isThreadWriterConflict(error, target.threadId) ||
-          !await canQueueOnDesktop(this.#codex, target.threadId, this.#newId())) throw error;
-      // Navigation needs a verified target, not a second writer. Don't
-      // change the old binding if the requested history can't be read.
-      desktopRead = await this.#codex.readThread({ includeTurns: true, threadId: target.threadId });
-      if (desktopRead.thread.id !== target.threadId) throw error;
-    }
-    this.#state.setBindingForNavigation({
-      expiresAtMs: nowMs + this.#bindingIdleTimeoutMs(),
-      projectPath: target.projectPath,
-      threadId: target.threadId,
-      updatedAtMs: nowMs,
-    });
-    let preview: ThreadPreview | null = null;
-    try {
-      const read = desktopRead ?? await this.#codex.readThread({
-        includeTurns: true,
-        threadId: target.threadId,
-      });
-      preview = buildThreadPreview(read, resumed);
-    } catch {
-      // Resume is already committed. A missing preview must not make the user
-      // believe that navigation itself failed.
-    }
-    return [
-      ...(target.archived ? ["Unarchived"] : []),
-      this.#formatThreadPreview(preview, target.threadId),
-      ...(desktopRead ? ["电脑正开着这条聊天，可以直接发消息接着聊。"] : []),
-      `${String(this.#bindingIdleTimeoutMinutes())} 分钟无活动后自动退出。`,
-    ].join("\n");
-  }
-
-  #formatThreadPreview(preview: ThreadPreview | null, threadId: string): string {
-    if (!preview) return `已进入会话：${threadId}`;
-    return [
-      `已进入会话：${preview.title ?? preview.id}`,
-      `状态：${preview.status ?? "未知"}`,
-      `模型：${preview.model ? compactModelName(preview.model, " ") : "未知"}`,
-      `强度：${preview.reasoningEffort ?? "未知"}`,
-      `权限：${preview.approvalsReviewer ?? "未知"}`,
-      "",
-      `最近提问：${preview.latestUserText ?? "（无）"}`,
-      `最近回复：${preview.finalAgentText ?? "（无）"}`,
-    ].join("\n");
   }
 
   async #newSessionReply(): Promise<string> {
@@ -2290,7 +2035,7 @@ export class BridgeEngine {
       mainThreadId: this.#mainThreadId,
       approvals: this.#approvals,
       ilinkHealthy: () => this.#ilinkHealthy,
-      listThreadPages: () => this.#listThreadPages(false),
+      listThreadPages: () => this.#navigation.listThreadPages(false),
       resume: this.#codex?.resumeThread ? (id) => this.#resumeThreadForControl(id) : undefined,
     });
   }
@@ -2333,103 +2078,6 @@ export class BridgeEngine {
 
   #bindingIdleTimeoutMs(): number {
     return this.#bindingIdleTimeoutMinutes() * 60 * 1_000;
-  }
-
-  async #listThreadPages(archived: boolean): Promise<unknown[]> {
-    const listThreads = this.#codex?.listThreads;
-    if (!listThreads) throw new Error("thread listing is not configured");
-    const pages: unknown[] = [];
-    const seenCursors = new Set<string>();
-    let cursor: string | undefined;
-    for (;;) {
-      const page = await listThreads.call(this.#codex, {
-        archived,
-        ...(cursor ? { cursor } : {}),
-      });
-      pages.push(page);
-      if (!page.nextCursor) return pages;
-      if (seenCursors.has(page.nextCursor)) {
-        throw new Error("thread list cursor cycle");
-      }
-      seenCursors.add(page.nextCursor);
-      cursor = page.nextCursor;
-    }
-  }
-
-  async #dispatchTurn(input: {
-    contextToken: string;
-    messageId: string;
-    turnInput: DurableTurnInput;
-  }, quoted?: { threadId: string; projectPath: string | null }): Promise<number> {
-    if (!this.#scheduler || !this.#mainThreadId) {
-      throw new Error("Bridge Codex dispatch is not configured");
-    }
-
-    const nowMs = this.#now();
-    const serializedInput = serializeDurableTurnInput(input.turnInput);
-    const currentBinding = this.#state.getBinding(nowMs);
-    const route = routeInboundText({
-      ...(quoted ? { quotedThreadId: quoted.threadId } : {}),
-      binding: currentBinding
-        ? {
-            ...(currentBinding.viaQuote ? { viaQuote: true as const } : {}),
-            expiresAtMs: currentBinding.expiresAtMs,
-            threadId: currentBinding.threadId,
-            updatedAtMs: currentBinding.updatedAtMs,
-          }
-        : null,
-      bindingIdleTimeoutMs: this.#bindingIdleTimeoutMs(),
-      mainThreadId: this.#mainThreadId,
-      notificationWindows: this.#state
-        .listLiveNotificationRoutes(nowMs)
-        .map(({ deliveredAtMs, expiresAtMs, threadId }) => ({
-          deliveredAtMs,
-          expiresAtMs,
-          threadId,
-        })),
-      nowMs,
-      text: input.turnInput.text,
-    });
-    if (route.kind === "ambiguousNotificationRoute") {
-      if (!this.#state.recovery.claimControl(this.#session, input.messageId, "check")) return 0;
-      try {
-        return await this.#replyToCommand(
-          input.contextToken,
-          input.messageId,
-          "有多个可回复任务，请长按目标消息选「引用」后重发，或用 p 选择项目，再用 s<n> 进入目标会话。",
-        );
-      } finally {
-        await this.#inbox.cleanupMedia(this.#inbox.dedupeKey(input.messageId));
-      }
-    }
-    const applyRouteBinding = (): void => {
-      if (!route.binding) return;
-      if (route.route === "quote" && quoted) {
-        this.#state.setBindingForNavigation({
-          viaQuote: true, threadId: quoted.threadId, projectPath: quoted.projectPath,
-          expiresAtMs: route.binding.expiresAtMs, updatedAtMs: nowMs,
-        });
-        return;
-      }
-      this.#state.setBinding({
-        ...(route.binding.viaQuote ? { viaQuote: true as const } : {}),
-        expiresAtMs: route.binding.expiresAtMs,
-        projectPath:
-          route.route === "binding" ? currentBinding?.projectPath ?? null : null,
-        threadId: route.binding.threadId,
-        updatedAtMs: nowMs,
-      });
-    };
-
-    return this.#scheduler.dispatch({
-      applyBinding: applyRouteBinding,
-      body: serializedInput,
-      contextToken: input.contextToken,
-      dedupeKey: this.#inbox.dedupeKey(input.messageId),
-      kind: "inbound",
-      messageId: input.messageId,
-      threadId: route.threadId,
-    });
   }
 
   /** Called by both the exact Desktop Stop and periodic read-only recovery. */
@@ -2972,7 +2620,6 @@ function formatModel(model: ModelCatalogEntry): string {
   return compactModelName(model.displayName, "-");
 }
 
-
 function findModelByReference(
   models: readonly ModelCatalogEntry[],
   reference: string,
@@ -3031,17 +2678,4 @@ function formatBatchApprovalConfirmation(
     ...approvals.map((approval) => `${approval.code}：${approval.summary}`),
     `两分钟内回复 ${command}#${confirmationCode} 确认；之后新增的审批不包含在内。`,
   ].join("\n");
-}
-
-
-function sameWindowsPath(left: string, right: string): boolean {
-  return windowsPathKey(left) === windowsPathKey(right);
-}
-
-function windowsPathKey(path: string): string {
-  const normalized = win32.normalize(path);
-  const root = win32.parse(normalized).root;
-  const withoutTrailing =
-    normalized === root ? normalized : normalized.replace(/[\\/]+$/u, "");
-  return withoutTrailing.toLocaleLowerCase("en-US");
 }

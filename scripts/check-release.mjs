@@ -37,7 +37,7 @@ if (
 ) {
   errors.push("cpu 必须严格限定为 x64");
 }
-if (packageJson.engines?.node !== ">=22.13.0") {
+if (packageJson.engines?.node !== ">=22.23.1") {
   errors.push("engines.node 必须包含已完整验证的 Node.js 22 LTS");
 }
 if (!packageJson.author) {

@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 
 import { build } from "esbuild";
 import { inject } from "postject";
+import { supportsConcurrentWal } from "../dist/runtime/sqlite-runtime.js";
 
 const SEA_FUSE = "NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2";
 const SEA_MANIFEST_ASSET = "codex-ilink/asset-manifest.json";
@@ -21,6 +22,9 @@ const EXECUTABLE_NAME = "codex-ilink-x86_64-pc-windows-msvc.exe";
 
 if (process.platform !== "win32" || process.arch !== "x64") {
   throw new Error("build:sea currently requires Windows x64");
+}
+if (!supportsConcurrentWal(process.versions.sqlite)) {
+  throw new Error("build:sea requires a Node.js runtime with the SQLite WAL fix");
 }
 
 const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -46,7 +50,7 @@ await build({
   logLevel: "info",
   outfile: bundlePath,
   platform: "node",
-  target: "node22.13",
+  target: "node22.23",
 });
 
 const packageJson = JSON.parse(

@@ -1,10 +1,14 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning
 
 import { fileURLToPath } from "node:url";
+import { preferPatchedRuntime } from "../runtime/sqlite-runtime.ts";
 
 // Hooks run for every Desktop prompt. Avoid both the CLI dependency graph
 // and the second Node process on this path.
-if (process.argv[2] === "__hook") {
+const forwarded = preferPatchedRuntime();
+if (forwarded !== undefined) {
+  process.exitCode = forwarded;
+} else if (process.argv[2] === "__hook") {
   const { runInternalHook } = await import("./internal-hook.ts");
   const root = fileURLToPath(new URL("../../", import.meta.url));
   process.exitCode = await runInternalHook(process.argv.slice(3), root);
